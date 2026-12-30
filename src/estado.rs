@@ -1,0 +1,737 @@
+//! Estado do app. No modo normal quem manda é o Soloist: os botões enviam comandos e a tela segue
+//! o que ele responde. Com `--demo`, o player é de mentira e usa os dados de `dados.rs`.
+
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use futures::{StreamExt, channel::mpsc};
+use gpui::{
+    Bounds, Context, FocusHandle, Hsla, Image, Pixels, Point, ScrollHandle, SharedString, Size,
+    Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, hsla, px, rgb, size,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{
+    capas::{self, Capas},
+    dados,
+    musica::{Musica, Origem, nome_da_qualidade},
+    recursos,
+    soloist::{self, Conexao, Evento, Mensagem, NaFila, Pasta, Posicao},
+};
+
+const PASSO: Duration = Duration::from_millis(250);
+/// Quantas músicas da fila o app pede e mostra.
+const TAMANHO_FILA: usize = 40;
+const TAMANHO_ANTERIORES: usize = 15;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pagina {
+    Inicio,
+    Busca,
+    Curtidas,
+    Playlist(usize),
+    Album(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Vidro {
+    Desfocado,
+    Mica,
+    Solido,
+}
+
+impl Vidro {
+    pub fn fundo(self) -> WindowBackgroundAppearance {
+        match self {
+            Vidro::Desfocado => WindowBackgroundAppearance::Blurred,
+            Vidro::Mica => WindowBackgroundAppearance::MicaAltBackdrop,
+            Vidro::Solido => WindowBackgroundAppearance::Opaque,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Repetir {
+    Nao,
+    Tudo,
+    Uma,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Barra {
+    Progresso,
+    Volume,
+}
+
+/// O que fica salvo entre uma abertura e outra.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ajustes {
+    pub vidro: Vidro,
+    pub escuro: f32,
+    pub volume: f32,
+}
+
+impl Default for Ajustes {
+    fn default() -> Self {
+        Self { vidro: Vidro::Desfocado, escuro: 0.5, volume: 0.4 }
+    }
+}
+
+impl Ajustes {
+    pub fn ler(pasta: Option<&Pasta>) -> Self {
+        let mut lidos: Self = pasta
+            .and_then(|p| std::fs::read(p.ajustes()).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        lidos.volume = lidos.volume.clamp(0., 1.);
+        lidos.escuro = lidos.escuro.clamp(0., 1.);
+        lidos
+    }
+}
+
+/// Fila da demonstração, com índices de `dados::FAIXAS`.
+pub struct Demo {
+    pub fila: Vec<usize>,
+    pub posicao: usize,
+    pub curtidas: HashSet<usize>,
+    sorteio: u32,
+}
+
+pub struct ByTune {
+    pub demo: Option<Demo>,
+    pub conexao: Conexao,
+    pub atual: Option<Musica>,
+    pub seguintes: Vec<Musica>,
+    pub anteriores: Vec<Musica>,
+    pub origem: Option<Origem>,
+    pub qualidade: Option<&'static str>,
+    /// O ByTune é o aparelho escolhido no Spotify, e não o celular, por exemplo.
+    pub ativo: bool,
+    pub pagina: Pagina,
+    pub historico: Vec<Pagina>,
+    pub tocando: bool,
+    pub segundos: f32,
+    pub volume: f32,
+    pub mudo: bool,
+    pub aleatorio: bool,
+    pub repetir: Repetir,
+    pub ver_fila: bool,
+    pub ver_ajustes: bool,
+    pub ver_albuns: bool,
+    pub mini: bool,
+    pub vidro: Vidro,
+    pub escuro: f32,
+    pub busca: String,
+    pub marcado_desde: Option<usize>,
+    pub foco_busca: FocusHandle,
+    pub foco: FocusHandle,
+    pub area_progresso: Rc<Cell<Bounds<Pixels>>>,
+    pub area_volume: Rc<Cell<Bounds<Pixels>>>,
+    pub arrasto: Option<Barra>,
+    pub lista: UniformListScrollHandle,
+    pub rolagem: ScrollHandle,
+    pub capas_demo: Vec<Arc<Image>>,
+    pub miniaturas_demo: Vec<Arc<Image>>,
+    pub capas: Capas,
+    pasta: Option<Pasta>,
+    comandos: Option<mpsc::UnboundedSender<String>>,
+    pedi_fila: bool,
+    /// Segundo da música no instante marcado; a posição atual é calculada a partir daqui.
+    marco: (Instant, f32),
+    ultimo_volume: Instant,
+    tamanho_normal: Size<Pixels>,
+    relogio: Option<Task<()>>,
+    ligacao: Option<Task<()>>,
+}
+
+impl ByTune {
+    pub fn novo(
+        demo: bool,
+        pasta: Option<Pasta>,
+        ajustes: Ajustes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let foco = cx.focus_handle();
+        window.focus(&foco, cx);
+        let mut este = Self {
+            demo: demo.then(|| Demo {
+                fila: dados::PLAYLISTS[0].faixas.to_vec(),
+                posicao: 0,
+                curtidas: (0..dados::FAIXAS.len()).step_by(3).collect(),
+                sorteio: 0x9e37_79b9,
+            }),
+            conexao: if demo { Conexao::Pronto } else { Conexao::Ligando },
+            atual: None,
+            seguintes: Vec::new(),
+            anteriores: Vec::new(),
+            origem: None,
+            qualidade: None,
+            ativo: demo,
+            pagina: Pagina::Inicio,
+            historico: Vec::new(),
+            tocando: false,
+            segundos: 0.,
+            volume: ajustes.volume,
+            mudo: false,
+            aleatorio: false,
+            repetir: Repetir::Nao,
+            ver_fila: true,
+            ver_ajustes: false,
+            ver_albuns: false,
+            mini: false,
+            vidro: ajustes.vidro,
+            escuro: ajustes.escuro,
+            busca: String::new(),
+            marcado_desde: None,
+            foco_busca: cx.focus_handle(),
+            foco,
+            area_progresso: Rc::default(),
+            area_volume: Rc::default(),
+            arrasto: None,
+            lista: UniformListScrollHandle::new(),
+            rolagem: ScrollHandle::new(),
+            capas_demo: if demo { recursos::capas() } else { Vec::new() },
+            miniaturas_demo: if demo { recursos::miniaturas() } else { Vec::new() },
+            capas: Capas::default(),
+            pasta,
+            comandos: None,
+            pedi_fila: false,
+            marco: (Instant::now(), 0.),
+            ultimo_volume: Instant::now(),
+            tamanho_normal: size(px(1240.), px(800.)),
+            relogio: None,
+            ligacao: None,
+        };
+        if demo {
+            este.espelhar_demo();
+        } else {
+            este.ligar(cx);
+        }
+        let entidade = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = entidade.update(cx, |este, _| este.salvar_ajustes());
+            true
+        });
+        este
+    }
+
+    pub fn salvar_ajustes(&self) {
+        let Some(pasta) = &self.pasta else { return };
+        let ajustes = Ajustes { vidro: self.vidro, escuro: self.escuro, volume: self.volume };
+        let gravado = serde_json::to_vec_pretty(&ajustes)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| std::fs::write(pasta.ajustes(), bytes));
+        if let Err(erro) = gravado {
+            eprintln!("não salvei os ajustes: {erro}");
+        }
+    }
+
+    // ---- Soloist ----
+
+    /// Abre o Soloist e passa a seguir o que ele diz. Serve também para tentar de novo.
+    pub fn ligar(&mut self, cx: &mut Context<Self>) {
+        let Some(pasta) = self.pasta.clone() else {
+            self.conexao = Conexao::Erro("Não achei a pasta do Soloist perto do ByTune.".into());
+            cx.notify();
+            return;
+        };
+        let (envia_comando, comandos) = mpsc::unbounded();
+        let (envia_evento, mut eventos) = mpsc::unbounded();
+        self.comandos = Some(envia_comando);
+        self.pedi_fila = false;
+        self.conexao = Conexao::Ligando;
+        let volume = (self.volume * 100.).round() as u8;
+        let motor = cx
+            .background_executor()
+            .spawn(soloist::manter(pasta, volume, comandos, envia_evento));
+        self.ligacao = Some(cx.spawn(async move |este, cx| {
+            let _motor = motor;
+            while let Some(evento) = eventos.next().await {
+                if este.update(cx, |este, cx| este.receber(evento, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn enviar(&self, comando: serde_json::Value) {
+        if self.conexao != Conexao::Pronto {
+            return;
+        }
+        let mut comando = comando;
+        comando["type"] = "command".into();
+        if let Some(canal) = &self.comandos {
+            let _ = canal.unbounded_send(comando.to_string());
+        }
+    }
+
+    fn receber(&mut self, evento: Evento, cx: &mut Context<Self>) {
+        match evento {
+            Evento::Conexao(conexao) => {
+                if conexao != Conexao::Pronto {
+                    self.tocando = false;
+                    self.relogio = None;
+                }
+                let ficou_pronto = conexao == Conexao::Pronto && self.conexao != Conexao::Pronto;
+                self.conexao = conexao;
+                if ficou_pronto {
+                    self.enviar(json!({ "command": "get_state" }));
+                    self.pedir_fila();
+                }
+            }
+            Evento::Mensagem(mensagem) => self.aplicar(*mensagem, cx),
+        }
+        self.atualizar_capas(cx);
+        cx.notify();
+    }
+
+    fn aplicar(&mut self, mensagem: Mensagem, cx: &mut Context<Self>) {
+        match mensagem {
+            Mensagem::AuthState { is_active, .. } | Mensagem::DeviceChanged { is_active } => {
+                self.ativo = is_active;
+            }
+            Mensagem::PlaybackState(e) => {
+                self.ativo = e.is_active;
+                self.trocar_musica(Musica::do_soloist(e.item));
+                self.origem = Origem::do_soloist(&e.context);
+                self.qualidade = nome_da_qualidade(&e.audio_quality.tier);
+                self.receber_opcoes(e.options);
+                self.receber_volume(e.volume);
+                self.receber_posicao(e.position);
+                self.receber_status(&e.status, cx);
+            }
+            Mensagem::TrackChanged { item } => {
+                self.trocar_musica(Musica::do_soloist(item));
+                self.marcar(0.);
+            }
+            Mensagem::PlaybackChanged { status } => self.receber_status(&status, cx),
+            Mensagem::VolumeChanged { volume } => self.receber_volume(volume),
+            Mensagem::ContextChanged { context } => self.origem = Origem::do_soloist(&context),
+            Mensagem::OptionsChanged { options } => self.receber_opcoes(options),
+            Mensagem::PositionSync { position } => self.receber_posicao(position),
+            Mensagem::QueueChanged { previous, upcoming } => {
+                // O aviso automático só traz 10; aí o app pede o resto uma vez.
+                if self.pedi_fila {
+                    self.pedi_fila = false;
+                } else {
+                    self.pedir_fila();
+                }
+                let ler = |itens: Vec<NaFila>, limite: usize| {
+                    itens.into_iter().filter_map(|q| Musica::do_soloist(q.item)).take(limite).collect()
+                };
+                self.seguintes = ler(upcoming, TAMANHO_FILA);
+                self.anteriores = ler(previous, TAMANHO_ANTERIORES);
+            }
+            Mensagem::Error { message } => {
+                self.pedi_fila = false;
+                eprintln!("o Soloist recusou um comando: {message}");
+            }
+            Mensagem::Outra => {}
+        }
+    }
+
+    fn pedir_fila(&mut self) {
+        self.pedi_fila = true;
+        self.enviar(json!({ "command": "get_queue", "limit": TAMANHO_FILA }));
+    }
+
+    fn trocar_musica(&mut self, nova: Option<Musica>) {
+        if nova.as_ref().map(|m| &m.uri) != self.atual.as_ref().map(|m| &m.uri)
+            && self.arrasto == Some(Barra::Progresso)
+        {
+            self.arrasto = None;
+        }
+        self.atual = nova;
+    }
+
+    fn receber_status(&mut self, status: &str, cx: &mut Context<Self>) {
+        // "buffering" é só a música carregando; o botão não deve piscar.
+        self.mudar_tocando(matches!(status, "playing" | "buffering"), cx);
+    }
+
+    fn receber_opcoes(&mut self, opcoes: soloist::Opcoes) {
+        self.aleatorio = opcoes.shuffle;
+        self.repetir = match opcoes.repeat.as_str() {
+            "context" => Repetir::Tudo,
+            "track" => Repetir::Uma,
+            _ => Repetir::Nao,
+        };
+    }
+
+    fn receber_volume(&mut self, volume: f32) {
+        // Enquanto você arrasta, vale o seu dedo. Volume zero vindo do mudo não apaga o anterior.
+        if self.arrasto == Some(Barra::Volume) || (self.mudo && volume == 0.) {
+            return;
+        }
+        self.volume = (volume / 100.).clamp(0., 1.);
+        self.mudo = false;
+    }
+
+    fn receber_posicao(&mut self, posicao: Posicao) {
+        let agora = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0., |d| d.as_millis() as f64);
+        // Um relógio acertado no meio do caminho não pode jogar a barra para longe.
+        let atraso = (agora - posicao.timestamp_ms).clamp(0., 5_000.) * posicao.speed;
+        self.marcar(((posicao.position_ms + atraso) / 1000.) as f32);
+    }
+
+    fn marcar(&mut self, segundos: f32) {
+        self.marco = (Instant::now(), segundos);
+        if self.arrasto != Some(Barra::Progresso) {
+            self.segundos = segundos.clamp(0., self.duracao().max(0.));
+        }
+    }
+
+    fn atualizar_capas(&mut self, cx: &mut Context<Self>) {
+        let mut precisa: Vec<SharedString> = Vec::new();
+        if let Some(m) = &self.atual {
+            precisa.extend(m.capa_pequena.clone());
+            precisa.extend(m.capa_grande.clone());
+        }
+        // A próxima já vem grande, para a troca de música não piscar.
+        precisa.extend(self.seguintes.first().and_then(|m| m.capa_grande.clone()));
+        let listas = self.seguintes.iter().chain(&self.anteriores);
+        precisa.extend(listas.filter_map(|m| m.capa_pequena.clone()));
+        for imagem in self.capas.manter(precisa) {
+            cx.drop_image(imagem, None);
+        }
+        self.baixar_capas(cx);
+    }
+
+    fn baixar_capas(&mut self, cx: &mut Context<Self>) {
+        while let Some(url) = self.capas.proxima() {
+            let endereco = url.clone();
+            let download = cx.background_executor().spawn(async move { capas::baixar(&endereco) });
+            cx.spawn(async move |este, cx| {
+                let capa = download.await;
+                let _ = este.update(cx, |este, cx| {
+                    este.capas.chegou(url, capa);
+                    este.baixar_capas(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    // ---- Leitura ----
+
+    pub fn duracao(&self) -> f32 {
+        self.atual.as_ref().map_or(0., |m| m.segundos)
+    }
+
+    /// Cor da capa que está tocando; branco quando não há capa.
+    pub fn destaque(&self) -> Hsla {
+        let Some(url) = self.atual.as_ref().and_then(|m| m.capa_pequena.as_ref()) else {
+            return hsla(0., 0., 0.92, 1.);
+        };
+        if let Some(n) = album_demo(url) {
+            return rgb(dados::ALBUNS[n].cor).into();
+        }
+        self.capas.pegar(url).map_or(hsla(0., 0., 0.92, 1.), |c| c.cor)
+    }
+
+    // ---- Navegação ----
+
+    pub fn ir(&mut self, pagina: Pagina, cx: &mut Context<Self>) {
+        if self.pagina == pagina {
+            return;
+        }
+        self.historico.push(self.pagina);
+        self.mostrar(pagina, cx);
+    }
+
+    pub fn voltar(&mut self, cx: &mut Context<Self>) {
+        if let Some(anterior) = self.historico.pop() {
+            self.mostrar(anterior, cx);
+        }
+    }
+
+    fn mostrar(&mut self, pagina: Pagina, cx: &mut Context<Self>) {
+        self.pagina = pagina;
+        self.lista = UniformListScrollHandle::new();
+        self.rolagem = ScrollHandle::new();
+        cx.notify();
+    }
+
+    // ---- Botões ----
+
+    pub fn tocar(&mut self, tocar: bool, cx: &mut Context<Self>) {
+        if self.demo.is_none() {
+            if self.conexao != Conexao::Pronto {
+                return;
+            }
+            if tocar && !self.ativo {
+                self.enviar(json!({ "command": "activate" }));
+            }
+            self.enviar(json!({ "command": if tocar { "play" } else { "pause" } }));
+            // Sem música carregada, espera o Soloist dizer se começou mesmo.
+            if self.atual.is_none() {
+                return;
+            }
+        }
+        self.mudar_tocando(tocar, cx);
+    }
+
+    /// O relógio só existe enquanto toca, para a janela parada não ser redesenhada à toa.
+    fn mudar_tocando(&mut self, tocando: bool, cx: &mut Context<Self>) {
+        if self.tocando != tocando {
+            self.marco = (Instant::now(), self.segundos);
+        }
+        self.tocando = tocando;
+        if !tocando {
+            self.relogio = None;
+        } else if self.relogio.is_none() {
+            self.relogio = Some(cx.spawn(async move |este, cx| {
+                loop {
+                    cx.background_executor().timer(PASSO).await;
+                    if este.update(cx, |este, cx| este.avancar(cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn avancar(&mut self, cx: &mut Context<Self>) {
+        if self.arrasto == Some(Barra::Progresso) {
+            return;
+        }
+        let agora = self.marco.1 + self.marco.0.elapsed().as_secs_f32();
+        self.segundos = agora.min(self.duracao());
+        if self.demo.is_some() && agora >= self.duracao() {
+            self.fim_da_faixa_demo();
+        }
+        cx.notify();
+    }
+
+    pub fn proxima(&mut self, cx: &mut Context<Self>) {
+        if self.demo.is_some() {
+            self.andar_demo();
+        } else {
+            self.enviar(json!({ "command": "skip_next" }));
+        }
+        cx.notify();
+    }
+
+    pub fn anterior(&mut self, cx: &mut Context<Self>) {
+        if let Some(demo) = &mut self.demo {
+            if self.segundos <= 3. {
+                demo.posicao = demo.posicao.checked_sub(1).unwrap_or(demo.fila.len() - 1);
+            }
+            self.marcar(0.);
+            self.espelhar_demo();
+        } else {
+            self.enviar(json!({ "command": "skip_prev" }));
+        }
+        cx.notify();
+    }
+
+    /// Vai para uma música da fila. O Soloist não tem "pular para", então avança uma a uma.
+    pub fn pular_para(&mut self, indice: usize, cx: &mut Context<Self>) {
+        if let Some(demo) = &self.demo {
+            let posicao = demo.posicao + 1 + indice;
+            self.tocar_posicao(posicao, cx);
+            return;
+        }
+        for _ in 0..=indice {
+            self.enviar(json!({ "command": "skip_next" }));
+        }
+    }
+
+    pub fn alternar_aleatorio(&mut self, cx: &mut Context<Self>) {
+        self.aleatorio = !self.aleatorio;
+        self.enviar(json!({ "command": "set_shuffle", "enabled": self.aleatorio }));
+        cx.notify();
+    }
+
+    pub fn alternar_repetir(&mut self, cx: &mut Context<Self>) {
+        self.repetir = match self.repetir {
+            Repetir::Nao => Repetir::Tudo,
+            Repetir::Tudo => Repetir::Uma,
+            Repetir::Uma => Repetir::Nao,
+        };
+        let (uma, tudo) = (self.repetir == Repetir::Uma, self.repetir == Repetir::Tudo);
+        self.enviar(json!({ "command": "set_repeat_track", "enabled": uma }));
+        self.enviar(json!({ "command": "set_repeat_context", "enabled": tudo }));
+        cx.notify();
+    }
+
+    pub fn mover_barra(&mut self, barra: Barra, ponto: Point<Pixels>, cx: &mut Context<Self>) {
+        let area = match barra {
+            Barra::Progresso => self.area_progresso.get(),
+            Barra::Volume => self.area_volume.get(),
+        };
+        if area.size.width <= px(0.) || (barra == Barra::Progresso && self.atual.is_none()) {
+            return;
+        }
+        let parte = ((ponto.x - area.origin.x) / area.size.width).clamp(0., 1.);
+        self.arrasto = Some(barra);
+        match barra {
+            Barra::Progresso => self.segundos = parte * self.duracao(),
+            Barra::Volume => {
+                self.volume = parte;
+                self.mudo = false;
+                // Ouve a mudança enquanto arrasta, sem inundar o Soloist.
+                if self.ultimo_volume.elapsed() > Duration::from_millis(80) {
+                    self.enviar_volume();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn soltar_barra(&mut self, cx: &mut Context<Self>) {
+        match self.arrasto.take() {
+            Some(Barra::Progresso) => {
+                self.marcar(self.segundos);
+                let ms = (self.segundos * 1000.) as u64;
+                self.enviar(json!({ "command": "seek", "position_ms": ms }));
+            }
+            Some(Barra::Volume) => self.enviar_volume(),
+            None => return,
+        }
+        cx.notify();
+    }
+
+    fn enviar_volume(&mut self) {
+        self.ultimo_volume = Instant::now();
+        let volume = if self.mudo { 0 } else { (self.volume * 100.).round() as u8 };
+        self.enviar(json!({ "command": "set_volume", "volume": volume }));
+    }
+
+    pub fn mudar_volume(&mut self, quanto: f32, cx: &mut Context<Self>) {
+        self.volume = (self.volume + quanto).clamp(0., 1.);
+        self.mudo = false;
+        self.enviar_volume();
+        cx.notify();
+    }
+
+    pub fn alternar_mudo(&mut self, cx: &mut Context<Self>) {
+        self.mudo = !self.mudo;
+        self.enviar_volume();
+        cx.notify();
+    }
+
+    pub fn mudar_vidro(&mut self, vidro: Vidro, window: &mut Window, cx: &mut Context<Self>) {
+        self.vidro = vidro;
+        // Mica e desfoque usam caminhos diferentes no Windows; zerar antes evita sobrar um no outro.
+        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        window.set_background_appearance(vidro.fundo());
+        self.salvar_ajustes();
+        cx.notify();
+    }
+
+    pub fn alternar_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mini = !self.mini;
+        self.ver_ajustes = false;
+        if self.mini {
+            self.tamanho_normal = window.viewport_size();
+            window.resize(size(px(380.), px(132.)));
+        } else {
+            window.resize(self.tamanho_normal);
+        }
+        cx.notify();
+    }
+
+    // ---- Demonstração ----
+
+    pub fn curtida_demo(&self, faixa: usize) -> bool {
+        self.demo.as_ref().is_some_and(|d| d.curtidas.contains(&faixa))
+    }
+
+    pub fn curtir(&mut self, faixa: usize, cx: &mut Context<Self>) {
+        if let Some(demo) = &mut self.demo
+            && !demo.curtidas.remove(&faixa)
+        {
+            demo.curtidas.insert(faixa);
+        }
+        cx.notify();
+    }
+
+    pub fn fila_demo_e(&self, faixas: &[usize]) -> bool {
+        self.demo.as_ref().is_some_and(|d| d.fila == faixas)
+    }
+
+    /// Músicas da página aberta, na ordem em que aparecem.
+    pub fn faixas_da_pagina(&self) -> Vec<usize> {
+        match self.pagina {
+            Pagina::Inicio => Vec::new(),
+            Pagina::Busca => dados::buscar(&self.busca),
+            Pagina::Curtidas => (0..dados::TOTAL_CURTIDAS).map(dados::curtida).collect(),
+            Pagina::Playlist(p) => dados::PLAYLISTS[p].faixas.to_vec(),
+            Pagina::Album(a) => dados::faixas_do_album(a),
+        }
+    }
+
+    pub fn tocar_lista(&mut self, faixas: Vec<usize>, posicao: usize, cx: &mut Context<Self>) {
+        let Some(demo) = &mut self.demo else { return };
+        if posicao >= faixas.len() {
+            return;
+        }
+        demo.fila = faixas;
+        self.tocar_posicao(posicao, cx);
+    }
+
+    fn tocar_posicao(&mut self, posicao: usize, cx: &mut Context<Self>) {
+        let Some(demo) = &mut self.demo else { return };
+        demo.posicao = posicao.min(demo.fila.len() - 1);
+        self.espelhar_demo();
+        self.marcar(0.);
+        self.mudar_tocando(true, cx);
+    }
+
+    fn espelhar_demo(&mut self) {
+        let Some(demo) = &self.demo else { return };
+        let (antes, resto) = demo.fila.split_at(demo.posicao);
+        self.atual = resto.first().map(|&f| Musica::da_demo(f));
+        self.seguintes = resto.iter().skip(1).take(TAMANHO_FILA).map(|&f| Musica::da_demo(f)).collect();
+        self.anteriores =
+            antes.iter().rev().take(TAMANHO_ANTERIORES).map(|&f| Musica::da_demo(f)).collect();
+    }
+
+    fn andar_demo(&mut self) {
+        let Some(demo) = &mut self.demo else { return };
+        let total = demo.fila.len();
+        demo.posicao = if self.aleatorio && total > 1 {
+            demo.sorteio ^= demo.sorteio << 13;
+            demo.sorteio ^= demo.sorteio >> 17;
+            demo.sorteio ^= demo.sorteio << 5;
+            (demo.posicao + 1 + demo.sorteio as usize % (total - 1)) % total
+        } else {
+            (demo.posicao + 1) % total
+        };
+        self.espelhar_demo();
+        self.marcar(0.);
+    }
+
+    fn fim_da_faixa_demo(&mut self) {
+        let Some(demo) = &self.demo else { return };
+        let acabou = !self.aleatorio
+            && self.repetir == Repetir::Nao
+            && demo.posicao + 1 == demo.fila.len();
+        if self.repetir == Repetir::Uma {
+            self.marcar(0.);
+            return;
+        }
+        self.andar_demo();
+        if acabou {
+            self.tocando = false;
+            self.relogio = None;
+        }
+    }
+}
+
+/// "demo:3" é a capa do álbum 3 da demonstração.
+pub fn album_demo(url: &str) -> Option<usize> {
+    url.strip_prefix("demo:")?.parse().ok()
+}
