@@ -80,27 +80,41 @@ impl Capas {
     }
 }
 
+/// Usa o TLS do próprio Windows, sem embutir outro no executável.
+pub fn tls() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build()
+}
+
+/// O endereço pode terminar em `#160`: a capa é reduzida para caber nesse lado antes de ir para
+/// a memória. Capa de playlist costuma vir com 640 px mesmo quando a tela mostra 42.
 pub fn baixar(url: &str) -> Result<Capa> {
+    let (url, lado) = match url.split_once('#') {
+        Some((url, lado)) => (url, lado.parse().ok()),
+        None => (url, None),
+    };
     ensure!(url.starts_with("https://"), "endereço de capa inesperado");
     static AGENTE: OnceLock<ureq::Agent> = OnceLock::new();
     let agente = AGENTE.get_or_init(|| {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::NativeTls)
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            )
+            .tls_config(tls())
             .build()
             .into()
     });
     let bytes = agente.get(url).call()?.body_mut().with_config().limit(MAXIMO_BYTES).read_to_vec()?;
-    abrir(&bytes)
+    abrir(&bytes, lado)
 }
 
-fn abrir(bytes: &[u8]) -> Result<Capa> {
-    let mut pixels = image::load_from_memory(bytes)?.into_rgba8();
+fn abrir(bytes: &[u8], lado: Option<u32>) -> Result<Capa> {
+    let mut imagem = image::load_from_memory(bytes)?;
+    if let Some(lado) = lado.filter(|&l| l > 0 && imagem.width().max(imagem.height()) > l) {
+        // Mantém a proporção: a capa nunca é cortada.
+        imagem = imagem.resize(lado, lado, image::imageops::FilterType::Triangle);
+    }
+    let mut pixels = imagem.into_rgba8();
     let cor = destaque(&pixels);
     // A GPUI espera azul e vermelho trocados.
     for p in pixels.pixels_mut() {
@@ -179,10 +193,17 @@ mod testes {
         capas.manter((0..10).map(url).collect());
         let indo: Vec<_> = std::iter::from_fn(|| capas.proxima()).collect();
         assert_eq!(indo.len(), JUNTAS);
-        capas.chegou(url(0), abrir(include_bytes!("../assets/capas/p1.jpg")));
+        capas.chegou(url(0), abrir(include_bytes!("../assets/capas/p1.jpg"), None));
         assert!(capas.pegar("https://x/0").is_some());
         assert_eq!(capas.manter(vec![url(5)]).len(), 1);
         assert!(capas.pegar("https://x/0").is_none());
+    }
+
+    #[test]
+    fn reduz_sem_cortar_e_nunca_aumenta() {
+        let bytes = include_bytes!("../assets/capas/c1.jpg");
+        let lado = |l| abrir(bytes, l).unwrap().imagem.size(0).width.0;
+        assert_eq!((lado(Some(88)), lado(Some(900)), lado(None)), (88, 320, 320));
     }
 
     #[test]

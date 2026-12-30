@@ -7,8 +7,8 @@ Projeto pessoal, sem ligação com o Spotify. Só para Windows, e precisa de con
 
 ## Situação
 
-O ByTune abre o Soloist (player oficial do Spotify, precisa de Premium) e mostra a música, a capa e
-a fila reais. Playlists, curtidas e busca ainda não existem: dependem da API do Spotify.
+O ByTune abre o Soloist (player oficial do Spotify) para o som e usa a API do Spotify para playlists,
+álbuns salvos, Curtidas e busca.
 
 ## Rodar
 
@@ -42,6 +42,21 @@ Depois abra o ByTune e escolha "ByTune" na lista de aparelhos do Spotify, uma ve
 O app acha essa pasta ao lado do executável ou em qualquer pasta acima dele. Dá para apontar outra
 com a variável `BYTUNE_SOLOIST`. Fechar o ByTune fecha o Soloist junto.
 
+## Biblioteca
+
+Playlists, Curtidas e busca precisam de um Client ID seu, grátis:
+
+1. No [painel do Spotify](https://developer.spotify.com/dashboard), crie um app com o endereço de
+   retorno `http://127.0.0.1:8000/callback`.
+2. Copie o Client ID e clique em "Colar o Client ID" no Início do ByTune.
+3. Aprove no navegador.
+
+O Client secret não é usado. O acesso fica no Gerenciador de Credenciais do Windows, com o nome
+`ByTune/Spotify`, e o botão Desconectar, nos ajustes, apaga ele.
+
+Limites que são do Spotify: as playlists feitas por ele não mostram as músicas para outros apps, e há uma
+cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
+
 ## Atalhos
 
 | Tecla | O que faz |
@@ -49,7 +64,7 @@ com a variável `BYTUNE_SOLOIST`. Fechar o ByTune fecha o Soloist junto.
 | Espaço | Tocar ou pausar |
 | Ctrl + ← / → | Música anterior ou próxima |
 | Ctrl + ↑ / ↓ | Volume |
-| Ctrl + K | Ir para a busca (só na demonstração) |
+| Ctrl + K | Ir para a busca |
 | Ctrl + M | Modo mini |
 
 ## Código
@@ -58,6 +73,8 @@ com a variável `BYTUNE_SOLOIST`. Fechar o ByTune fecha o Soloist junto.
 |---|---|
 | `src/soloist.rs` | Abre, conversa e encerra o Soloist |
 | `src/estado.rs` | Estado do app e o que cada botão faz |
+| `src/conta.rs` | Login e pedidos à API do Spotify |
+| `src/biblioteca.rs` | Playlists, álbuns, Curtidas e busca |
 | `src/musica.rs` | Traduz os dados do Soloist para a tela |
 | `src/capas.rs` | Baixa as capas, tira a cor e libera a memória |
 | `src/dados.rs` | Dados inventados da demonstração |

@@ -3,18 +3,21 @@
 //! Regra das capas: nunca cortar, desfocar nem pôr nada por cima.
 //! A cor da capa pode tingir o vidro.
 
-use std::rc::Rc;
+use std::ops::Range;
 
 use gpui::{
     AnyElement, Background, BoxShadow, Context, CursorStyle, Div, ElementInputHandler, FontWeight,
     Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Render, SharedString,
     Stateful, Svg, Window, WindowControlArea, canvas, div, hsla, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, svg, uniform_list,
+    linear_gradient, point, prelude::*, px, rgb, svg, uniform_list, UniformListScrollHandle, ClipboardItem,
 };
 
 use crate::{
-    dados::{ALBUNS, FAIXAS, PLAYLISTS, milhar, tempo},
-    estado::{Barra, ByTune, Pagina, Repetir, Vidro, album_demo},
+    biblioteca::{Acesso, Colecao, PAINEL, RETORNO},
+    dados::{milhar, tempo},
+    estado::{
+        ALBUNS_NO_INICIO, Barra, ByTune, PLAYLISTS_NO_INICIO, Pagina, Repetir, Vidro, album_demo,
+    },
     musica::Musica,
     soloist::Conexao,
 };
@@ -138,7 +141,13 @@ fn duas_linhas(a: impl Into<SharedString>, b: impl Into<SharedString>, tinta: Hs
 impl ByTune {
     /// Capa de verdade ou, enquanto ela não chega, um quadro vazio do mesmo tamanho.
     fn capa(&self, musica: Option<&Musica>, lado: f32) -> AnyElement {
-        let url = musica.and_then(|m| if lado <= 80. { m.capa_pequena.as_ref() } else { m.capa_grande.as_ref() });
+        self.capa_de(
+            musica.and_then(|m| if lado <= 80. { m.capa_pequena.as_ref() } else { m.capa_grande.as_ref() }),
+            lado,
+        )
+    }
+
+    fn capa_de(&self, url: Option<&SharedString>, lado: f32) -> AnyElement {
         if let Some(album) = url.and_then(|u| album_demo(u)) {
             return self.capa_album(album, lado).into_any_element();
         }
@@ -210,9 +219,7 @@ impl ByTune {
                         )
                     }),
             )
-            .when(self.demo.is_some(), |d| {
-                d.child(self.campo_busca((largura * 0.32).clamp(180., 400.), cx))
-            })
+            .child(self.campo_busca((largura * 0.32).clamp(180., 400.), cx))
             .child(
                 div()
                     .flex()
@@ -276,10 +283,8 @@ impl ByTune {
                         este.apagar_letra(true, cx);
                         window.focus(&este.foco, cx);
                     }
-                    "enter" => {
-                        let achadas = este.faixas_da_pagina();
-                        este.tocar_lista(achadas, 0, cx);
-                    }
+                    "enter" => este.buscar_agora(cx),
+                    "v" if tecla.keystroke.modifiers.control => este.colar_busca(cx),
                     _ => {}
                 }
             }))
@@ -334,7 +339,7 @@ impl ByTune {
             .hover(|s| s.bg(branco(0.08)))
             .child(icone(nome, 17., branco(if aberto { 0.96 } else { 0.66 })))
             .child(rotulo)
-            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina, cx)))
+            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina.clone(), cx)))
     }
 
     fn lateral(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -356,21 +361,19 @@ impl ByTune {
                 .child(rotulo)
                 .on_click(cx.listener(move |este, _, _, cx| {
                     este.ver_albuns = albuns;
+                    este.lista_menu = UniformListScrollHandle::new();
+                    este.biblioteca.visiveis_menu = 0..20;
+                    este.atualizar_capas(cx);
                     cx.notify();
                 }))
         };
-        let itens: Vec<(usize, &str, &str, Pagina)> = if self.ver_albuns {
-            ALBUNS
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (i, a.titulo, a.artista, Pagina::Album(i)))
-                .collect()
-        } else {
-            PLAYLISTS
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.capa, p.nome, p.descricao, Pagina::Playlist(i)))
-                .collect()
+        let quantas =
+            if self.ver_albuns { self.biblioteca.albuns.len() } else { self.biblioteca.playlists.len() };
+        let vazia = match (&self.biblioteca.acesso, self.ver_albuns) {
+            (Acesso::Pronto, _) if self.biblioteca.carregando => "Carregando…",
+            (Acesso::Pronto, true) => "Nenhum álbum salvo.",
+            (Acesso::Pronto, false) => "Nenhuma playlist.",
+            _ => "Conecte a biblioteca no Início para ver suas playlists e álbuns.",
         };
         painel(self.escuro)
             .flex()
@@ -398,31 +401,57 @@ impl ByTune {
                     .child(aba("a-playlists", "Playlists", false, cx))
                     .child(aba("a-albuns", "Álbuns", true, cx)),
             )
+            .when(quantas == 0, |d| {
+                d.child(
+                    div()
+                        .px(px(18.))
+                        .pt(px(4.))
+                        .text_size(px(12.5))
+                        .text_color(branco(0.55))
+                        .child(vazia),
+                )
+            })
             .child(
-                div()
-                    .id("biblioteca")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(10.))
-                    .pb(px(10.))
-                    .children(itens.into_iter().enumerate().map(|(i, (capa, a, b, pagina))| {
-                        let aberto = self.pagina == pagina;
-                        div()
-                            .id(("item", i))
-                            .flex()
-                            .items_center()
-                            .gap(px(11.))
-                            .p(px(6.))
-                            .rounded(px(11.))
-                            .cursor_pointer()
-                            .when(aberto, |d| d.bg(branco(0.1)))
-                            .hover(|s| s.bg(branco(0.08)))
-                            .child(self.capa_album(capa, 42.))
-                            .child(duas_linhas(a.to_owned(), b.to_owned(), branco(0.92)))
-                            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina, cx)))
-                    })),
+                uniform_list(
+                    "biblioteca",
+                    quantas,
+                    cx.processor(|este, visiveis: Range<usize>, _, cx| {
+                        este.ver_linhas(visiveis.clone(), true, cx);
+                        visiveis.filter_map(|n| este.item_biblioteca(n, cx)).collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.lista_menu)
+                .flex_1()
+                .min_h_0()
+                .px(px(10.))
+                .pb(px(10.)),
             )
+    }
+
+    fn item_biblioteca(&self, n: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (c, pagina) = if self.ver_albuns {
+            let c = self.biblioteca.albuns.get(n)?;
+            (c, Pagina::Album(c.uri.clone()))
+        } else {
+            let c = self.biblioteca.playlists.get(n)?;
+            (c, Pagina::Playlist(c.uri.clone()))
+        };
+        let tinta = if self.pagina_tocando(&pagina) { self.destaque() } else { branco(0.92) };
+        let item = div()
+            .id(("item", n))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .p(px(6.))
+            .rounded(px(11.))
+            .cursor_pointer()
+            .when(self.pagina == pagina, |d| d.bg(branco(0.1)))
+            .hover(|s| s.bg(branco(0.08)))
+            .child(self.capa_de(c.capa_pequena.as_ref(), 42.))
+            .child(duas_linhas(c.nome.clone(), c.descricao.clone(), tinta))
+            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina.clone(), cx)));
+        Some(item.into_any_element())
     }
 
     fn nome_e_artista(&self) -> (SharedString, SharedString) {
@@ -430,54 +459,6 @@ impl ByTune {
             Some(m) => (m.titulo.clone(), m.artista.clone()),
             None => ("Nada tocando".into(), "ByTune".into()),
         }
-    }
-
-    fn lateral_ao_vivo(&self) -> impl IntoElement {
-        painel(self.escuro)
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(252.))
-            .child(
-                div().flex_none().px(px(18.)).pt(px(18.)).pb(px(10.)).child(titulo("Tocadas antes", 16.)),
-            )
-            .child(
-                div()
-                    .id("anteriores")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(10.))
-                    .children(self.anteriores.iter().map(|m| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(11.))
-                            .p(px(6.))
-                            .child(self.capa(Some(m), 38.))
-                            .child(duas_linhas(m.titulo.clone(), m.artista.clone(), branco(0.78)))
-                    }))
-                    .when(self.anteriores.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px(px(8.))
-                                .text_size(px(12.5))
-                                .text_color(branco(0.55))
-                                .child("O que você ouvir aparece aqui."),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .mx(px(18.))
-                    .py(px(14.))
-                    .border_t_1()
-                    .border_color(branco(0.08))
-                    .text_size(px(12.))
-                    .text_color(branco(0.5))
-                    .child("Playlists, curtidas e busca entram na próxima etapa."),
-            )
     }
 
     fn botao_texto(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
@@ -498,8 +479,8 @@ impl ByTune {
             .child(texto)
     }
 
-    /// Tela do modo real: a música de agora ou o que falta para o som funcionar.
-    fn ao_vivo(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// A música de agora em tamanho grande, ou o que falta para o som funcionar.
+    fn agora(&self, cx: &mut Context<Self>) -> AnyElement {
         let parear = "Abra o Spotify neste PC ou no celular (na mesma rede), toque uma música e escolha “ByTune” na lista de aparelhos.";
         match (&self.conexao, &self.atual) {
             (Conexao::Ligando, _) => {
@@ -548,14 +529,17 @@ impl ByTune {
             .children(acao)
     }
 
-    fn tocando_agora(&self, m: &Musica, cx: &mut Context<Self>) -> impl IntoElement {
-        let tinta = self.destaque();
-        let situacao = match (self.ativo, self.tocando) {
+    fn situacao(&self) -> &'static str {
+        match (self.ativo, self.tocando) {
             (false, true) => "Tocando em outro aparelho",
             (false, false) => "De onde você parou",
             (true, true) => "Tocando agora",
             (true, false) => "Pausada",
-        };
+        }
+    }
+
+    fn tocando_agora(&self, m: &Musica, cx: &mut Context<Self>) -> impl IntoElement {
+        let tinta = self.destaque();
         let detalhe = if m.album.is_empty() || m.album == m.titulo {
             m.artista.clone()
         } else {
@@ -589,7 +573,7 @@ impl ByTune {
                     .px(px(26.))
                     .py(px(22.))
                     .child(self.capa(Some(m), 300.))
-                    .child(div().mt(px(20.)).text_size(px(13.)).text_color(tinta).child(situacao))
+                    .child(div().mt(px(20.)).text_size(px(13.)).text_color(tinta).child(self.situacao()))
                     .child(
                         titulo(m.titulo.clone(), 34.)
                             .font_weight(FontWeight::BOLD)
@@ -619,8 +603,10 @@ impl ByTune {
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap(px(8.))
                             .mt(px(16.))
+                            .children(self.coracao("v-curtir", &m.uri, 19., cx))
                             .when(!self.ativo && self.tocando, |d| {
                                 d.child(
                                     self.botao_texto("v-aqui", "Ouvir aqui")
@@ -638,90 +624,22 @@ impl ByTune {
     }
 
     fn conteudo(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.demo.is_none() {
-            return self.ao_vivo(cx);
-        }
         match self.pagina {
+            Pagina::Agora => self.agora(cx),
             Pagina::Inicio => self.inicio(cx).into_any_element(),
             _ => self.pagina_lista(cx).into_any_element(),
         }
     }
 
     fn inicio(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let faixa_atual = self.demo.as_ref().map_or(0, |d| d.fila[d.posicao]);
-        let atual = &FAIXAS[faixa_atual];
-        let album_atual = atual.album;
-        let tinta = self.destaque();
+        let b = &self.biblioteca;
+        let conectada = b.acesso == Acesso::Pronto;
         div()
             .id("inicio")
             .track_scroll(&self.rolagem)
             .size_full()
             .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(26.))
-                    .p(px(26.))
-                    .rounded_t(px(17.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(tinta.opacity(0.24), 0.),
-                        linear_color_stop(tinta.opacity(0.), 1.),
-                    ))
-                    .child(self.capa_album(album_atual, 172.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_size(px(13.)).text_color(tinta).child(
-                                if self.tocando { "Tocando agora" } else { "Pausada" },
-                            ))
-                            .child(titulo(atual.titulo, 42.).font_weight(FontWeight::BOLD).mt(px(4.)))
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .text_size(px(14.))
-                                    .text_color(branco(0.7))
-                                    .child(format!(
-                                        "{} · {}",
-                                        ALBUNS[album_atual].artista, ALBUNS[album_atual].titulo
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .mt(px(18.))
-                                    .child(botao_tocar("h-tocar", self.tocando, 44.).on_click(
-                                        cx.listener(|este, _, _, cx| este.tocar(!este.tocando, cx)),
-                                    ))
-                                    .child(self.coracao("h-curtir", faixa_atual, 19., cx))
-                                    .child(
-                                        div()
-                                            .id("h-album")
-                                            .px(px(14.))
-                                            .h(px(34.))
-                                            .flex()
-                                            .items_center()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(branco(0.16))
-                                            .text_size(px(13.))
-                                            .text_color(branco(0.86))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(branco(0.1)))
-                                            .child("Ver álbum")
-                                            .on_click(cx.listener(move |este, _, _, cx| {
-                                                este.ir(Pagina::Album(album_atual), cx)
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
+            .child(self.destaque_inicio(cx))
             .child(
                 div()
                     .flex()
@@ -729,85 +647,230 @@ impl ByTune {
                     .px(px(26.))
                     .pb(px(26.))
                     .gap(px(14.))
-                    .child(titulo("Suas playlists", 19.))
-                    .child(
-                        div().grid().grid_cols(2).gap(px(10.)).children(
-                            PLAYLISTS.iter().enumerate().take(6).map(|(i, p)| {
-                                div()
-                                    .id(("atalho", i))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(13.))
-                                    .p(px(9.))
-                                    .pr(px(13.))
-                                    .min_w_0()
-                                    .rounded(px(13.))
-                                    .bg(branco(0.055))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(branco(0.11)))
-                                    .child(self.capa_album(p.capa, 52.))
-                                    .child(duas_linhas(p.nome, p.descricao, branco(0.95)))
-                                    .child(self.tocar_colecao(("t-atalho", i), p.faixas.to_vec(), cx))
-                                    .on_click(cx.listener(move |este, _, _, cx| {
-                                        este.ir(Pagina::Playlist(i), cx)
-                                    }))
-                            }),
-                        ),
-                    )
-                    .child(titulo("Álbuns salvos", 19.).mt(px(14.)))
-                    .child(div().flex().flex_wrap().gap(px(6.)).mx(px(-9.)).children(
-                        ALBUNS.iter().enumerate().map(|(i, a)| {
+                    .when(!conectada, |d| d.child(self.conectar(cx)))
+                    .when(!b.playlists.is_empty(), |d| {
+                        let cartoes = b.playlists.iter().take(PLAYLISTS_NO_INICIO).enumerate();
+                        d.child(titulo("Suas playlists", 19.)).child(
                             div()
-                                .id(("album", i))
-                                .flex()
-                                .flex_col()
-                                .w(px(150.))
-                                .p(px(9.))
+                                .grid()
+                                .grid_cols(2)
                                 .gap(px(10.))
-                                .rounded(px(14.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(branco(0.08)))
-                                .child(self.capa_album(i, 132.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .child(duas_linhas(a.titulo, a.artista, branco(0.95))),
-                                )
-                                .on_click(
-                                    cx.listener(move |este, _, _, cx| este.ir(Pagina::Album(i), cx)),
-                                )
-                        }),
-                    )),
+                                .children(cartoes.map(|(i, c)| self.cartao_playlist(i, c, cx))),
+                        )
+                    })
+                    .when(!b.albuns.is_empty(), |d| {
+                        let cartoes = b.albuns.iter().take(ALBUNS_NO_INICIO).enumerate();
+                        d.child(titulo("Álbuns salvos", 19.).mt(px(14.))).child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .mx(px(-9.))
+                                .children(cartoes.map(|(i, c)| self.cartao_album(i, c, cx))),
+                        )
+                    }),
             )
     }
 
-    /// Botão que toca uma coleção inteira sem abrir a página dela.
+    fn destaque_inicio(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tinta = self.destaque();
+        let caixa = div().flex().items_center().gap(px(26.)).p(px(26.)).rounded_t(px(17.)).bg(
+            linear_gradient(
+                180.,
+                linear_color_stop(tinta.opacity(0.24), 0.),
+                linear_color_stop(tinta.opacity(0.), 1.),
+            ),
+        );
+        let (Conexao::Pronto, Some(m)) = (&self.conexao, &self.atual) else {
+            return caixa.min_h(px(200.)).child(self.agora(cx));
+        };
+        let detalhe: SharedString = if m.album.is_empty() {
+            m.artista.clone()
+        } else {
+            format!("{} · {}", m.artista, m.album).into()
+        };
+        caixa
+            .child(
+                div()
+                    .id("h-capa")
+                    .cursor_pointer()
+                    .child(self.capa(Some(m), 172.))
+                    .on_click(cx.listener(|este, _, _, cx| este.ir(Pagina::Agora, cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(13.)).text_color(tinta).child(self.situacao()))
+                    .child(
+                        titulo(m.titulo.clone(), 38.)
+                            .font_weight(FontWeight::BOLD)
+                            .mt(px(4.))
+                            .line_clamp(2),
+                    )
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .truncate()
+                            .text_size(px(14.))
+                            .text_color(branco(0.7))
+                            .child(detalhe),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .mt(px(18.))
+                            .child(botao_tocar("h-tocar", self.tocando, 44.).on_click(
+                                cx.listener(|este, _, _, cx| este.tocar(!este.tocando, cx)),
+                            ))
+                            .children(self.coracao("h-curtir", &m.uri, 19., cx))
+                            .when_some(m.link(), |d, link| {
+                                d.child(
+                                    self.botao_texto("h-spotify", "Abrir no Spotify")
+                                        .on_click(move |_, _, cx| cx.open_url(&link)),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn cartao_playlist(&self, i: usize, c: &Colecao, cx: &mut Context<Self>) -> AnyElement {
+        let pagina = Pagina::Playlist(c.uri.clone());
+        div()
+            .id(("atalho", i))
+            .flex()
+            .items_center()
+            .gap(px(13.))
+            .p(px(9.))
+            .pr(px(13.))
+            .min_w_0()
+            .rounded(px(13.))
+            .bg(branco(0.055))
+            .cursor_pointer()
+            .hover(|s| s.bg(branco(0.11)))
+            .child(self.capa_de(c.capa_pequena.as_ref(), 52.))
+            .child(duas_linhas(c.nome.clone(), c.descricao.clone(), branco(0.95)))
+            .child(self.tocar_colecao(("t-atalho", i), pagina.clone(), 34., cx))
+            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina.clone(), cx)))
+            .into_any_element()
+    }
+
+    fn cartao_album(&self, i: usize, c: &Colecao, cx: &mut Context<Self>) -> AnyElement {
+        let pagina = Pagina::Album(c.uri.clone());
+        div()
+            .id(("album", i))
+            .flex()
+            .flex_col()
+            .w(px(150.))
+            .p(px(9.))
+            .gap(px(10.))
+            .rounded(px(14.))
+            .cursor_pointer()
+            .hover(|s| s.bg(branco(0.08)))
+            .child(self.capa_de(c.capa_media.as_ref(), 132.))
+            .child(div().flex().child(duas_linhas(c.nome.clone(), c.descricao.clone(), branco(0.95))))
+            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina.clone(), cx)))
+            .into_any_element()
+    }
+
+    /// Passos para ligar as playlists, curtidas e busca.
+    fn conectar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let texto = |t: SharedString| {
+            div().text_size(px(13.5)).line_height(px(20.)).text_color(branco(0.72)).child(t)
+        };
+        let caixa = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(20.))
+            .rounded(px(14.))
+            .bg(branco(0.055));
+        if self.biblioteca.acesso == Acesso::Entrando {
+            return caixa
+                .child(titulo("Aprove no navegador", 19.))
+                .child(texto("A página do Spotify abriu no seu navegador. Depois de aceitar, volte para cá.".into()))
+                .child(
+                    div().flex().child(
+                        self.botao_texto("k-cancelar", "Cancelar")
+                            .on_click(cx.listener(|este, _, _, cx| este.desistir_login(cx))),
+                    ),
+                );
+        }
+        let erro = match &self.biblioteca.acesso {
+            Acesso::Erro(motivo) => Some(motivo.clone()),
+            _ => None,
+        };
+        caixa
+            .child(titulo("Conecte a sua biblioteca", 19.))
+            .when_some(erro, |d, motivo| {
+                d.child(div().text_size(px(13.5)).text_color(cor(0xff9a8b)).child(motivo))
+            })
+            .child(texto(
+                "O Spotify pede um cadastro grátis de app, uma vez só. No painel, crie um app com o \
+                 endereço de retorno abaixo, copie o Client ID e volte para cá."
+                    .into(),
+            ))
+            .child(texto(RETORNO.into()).text_color(branco(0.95)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .mt(px(4.))
+                    .child(
+                        self.botao_texto("k-painel", "1. Abrir o painel")
+                            .on_click(|_, _, cx| cx.open_url(PAINEL)),
+                    )
+                    .child(self.botao_texto("k-retorno", "2. Copiar o endereço").on_click(cx.listener(
+                        |este, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(RETORNO.into()));
+                            este.avisar("Endereço copiado.", cx);
+                        },
+                    )))
+                    .child(
+                        self.botao_texto("k-colar", "3. Colar o Client ID")
+                            .bg(branco(0.94))
+                            .text_color(preto(1.))
+                            .hover(|s| s.bg(branco(1.)))
+                            .on_click(cx.listener(|este, _, _, cx| este.colar_cliente(cx))),
+                    ),
+            )
+    }
+
+    /// Botão que toca uma playlist ou lista inteira, sem precisar abrir a página dela.
     fn tocar_colecao(
         &self,
-        id: (&'static str, usize),
-        faixas: Vec<usize>,
+        id: impl Into<gpui::ElementId>,
+        pagina: Pagina,
+        tamanho: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ativa = self.fila_demo_e(&faixas);
-        botao_tocar(id, ativa && self.tocando, 34.).on_click(cx.listener(move |este, _, _, cx| {
+        let ativa = self.pagina_tocando(&pagina);
+        botao_tocar(id, ativa && self.tocando, tamanho).on_click(cx.listener(move |este, _, _, cx| {
             cx.stop_propagation();
             if ativa {
                 este.tocar(!este.tocando, cx);
             } else {
-                este.tocar_lista(faixas.clone(), 0, cx);
+                este.tocar_pagina(pagina.clone(), None, cx);
             }
         }))
     }
 
+    /// Só aparece quando já se sabe se a música está nas Curtidas.
     fn coracao(
         &self,
         id: impl Into<gpui::ElementId>,
-        faixa: usize,
+        uri: &SharedString,
         tamanho: f32,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let curtida = self.curtida_demo(faixa);
-        div()
+    ) -> Option<AnyElement> {
+        let curtida = *self.biblioteca.curtidas.get(uri)?;
+        let uri = uri.clone();
+        let coracao = div()
             .id(id)
             .flex()
             .flex_none()
@@ -824,48 +887,51 @@ impl ByTune {
             })
             .on_click(cx.listener(move |este, _, _, cx| {
                 cx.stop_propagation();
-                este.curtir(faixa, cx);
-            }))
+                este.curtir(uri.clone(), cx);
+            }));
+        Some(coracao.into_any_element())
     }
 
-    fn pagina_lista(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let faixas = Rc::new(self.faixas_da_pagina());
-        let total: u32 = faixas.iter().map(|&f| FAIXAS[f].segundos).sum();
-        let resumo = format!(
-            "{} {} · {}",
-            milhar(faixas.len()),
-            if faixas.len() == 1 { "música" } else { "músicas" },
-            if total >= 3600 {
-                format!("{} h {} min", total / 3600, total % 3600 / 60)
-            } else {
-                format!("{} min", total.div_ceil(60))
+    fn pagina_lista(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.biblioteca.acesso != Acesso::Pronto {
+            return div().size_full().p(px(26.)).child(self.conectar(cx)).into_any_element();
+        }
+        let lista = self.biblioteca.listas.get(&self.pagina);
+        let quantas = lista.map_or(0, |l| l.itens.len());
+        let lendo = lista.is_some_and(|l| !l.iniciada && l.erro.is_none());
+        let erro = lista.and_then(|l| l.erro.clone());
+        let busca = self.busca.trim();
+        let resumo = if lendo {
+            "Carregando…".to_owned()
+        } else {
+            let nome = if quantas == 1 { "música" } else { "músicas" };
+            let inteira = lista.filter(|l| l.itens.iter().all(Option::is_some));
+            let total = inteira.map_or(0, |l| l.itens.iter().flatten().map(|m| m.segundos as u32).sum());
+            match total {
+                0 => format!("{} {nome}", milhar(quantas)),
+                t if t >= 3600 => format!("{} {nome} · {} h {} min", milhar(quantas), t / 3600, t % 3600 / 60),
+                t => format!("{} {nome} · {} min", milhar(quantas), t.div_ceil(60)),
             }
-        );
-        let (capa, nome, detalhe): (Option<usize>, SharedString, String) = match self.pagina {
-            Pagina::Playlist(p) => {
-                let p = &PLAYLISTS[p];
-                (Some(p.capa), p.nome.into(), format!("{} · {resumo}", p.descricao))
+        };
+        let colecao = self.biblioteca.colecao(&self.pagina);
+        let (nome, detalhe): (SharedString, String) = match (&self.pagina, colecao) {
+            (Pagina::Album(_), Some(c)) => (c.nome.clone(), format!("{} · {resumo}", c.descricao)),
+            (_, Some(c)) => (c.nome.clone(), if lendo { resumo } else { c.descricao.to_string() }),
+            (Pagina::Curtidas, _) => ("Curtidas".into(), resumo),
+            (Pagina::Busca, _) if busca.is_empty() => {
+                ("Buscar".into(), "Digite no campo do topo: música, artista ou álbum.".to_owned())
             }
-            Pagina::Album(a) => {
-                let album = &ALBUNS[a];
-                (Some(a), album.titulo.into(), format!("{} · {} · {resumo}", album.artista, album.ano))
-            }
-            Pagina::Curtidas => (None, "Curtidas".into(), resumo),
-            Pagina::Busca if self.busca.trim().is_empty() => (
-                None,
-                "Buscar".into(),
-                "Digite no campo do topo. Pode ser sem acento.".to_owned(),
-            ),
-            _ if faixas.is_empty() => (
-                None,
-                format!("Nada para “{}”", self.busca.trim()).into(),
+            (Pagina::Busca, _) if lista.is_some_and(|l| l.iniciada) && quantas == 0 => (
+                format!("Nada para “{busca}”").into(),
                 "Confira a escrita ou tente só o nome do artista.".to_owned(),
             ),
-            _ => (None, format!("“{}”", self.busca.trim()).into(), resumo),
+            (Pagina::Busca, _) => (format!("“{busca}”").into(), resumo),
+            _ => ("Esta página não existe mais".into(), String::new()),
         };
-        let tinta = capa.map_or(branco(1.), |c| cor(ALBUNS[c].cor));
-        let quantas = faixas.len();
-        let da_lista = faixas.clone();
+        let capa = colecao.and_then(|c| c.capa_media.clone());
+        let tinta = colecao.map_or(branco(1.), |c| self.cor_da_capa(c.capa_media.as_ref()));
+        // Uma playlist que o Spotify não deixa ler ainda pode ser tocada inteira.
+        let da_para_tocar = quantas > 0 || matches!(self.pagina, Pagina::Playlist(_)) && colecao.is_some();
         div()
             .size_full()
             .flex()
@@ -882,10 +948,10 @@ impl ByTune {
                     .rounded_t(px(17.))
                     .bg(linear_gradient(
                         180.,
-                        linear_color_stop(tinta.opacity(if capa.is_some() { 0.24 } else { 0.05 }), 0.),
+                        linear_color_stop(tinta.opacity(if colecao.is_some() { 0.24 } else { 0.05 }), 0.),
                         linear_color_stop(tinta.opacity(0.), 1.),
                     ))
-                    .when_some(capa, |d, c| d.child(self.capa_album(c, 132.)))
+                    .when(colecao.is_some(), |d| d.child(self.capa_de(capa.as_ref(), 132.)))
                     .child(
                         div()
                             .flex()
@@ -893,40 +959,42 @@ impl ByTune {
                             .flex_1()
                             .min_w_0()
                             .gap(px(7.))
-                            .child(titulo(nome, 36.).font_weight(FontWeight::BOLD))
+                            .child(titulo(nome, 34.).font_weight(FontWeight::BOLD).line_clamp(2))
                             .child(
                                 div().text_size(px(13.5)).text_color(branco(0.62)).child(detalhe),
                             ),
                     )
-                    .when(quantas > 0, |d| {
+                    .when(da_para_tocar, |d| {
                         d.child(
                             chave("p-aleatorio", "aleatorio", 18., self.tinta_ativa(self.aleatorio), self.aleatorio)
                                 .on_click(cx.listener(|este, _, _, cx| este.alternar_aleatorio(cx))),
                         )
-                        .child({
-                            let ativa = self.fila_demo_e(&faixas);
-                            let faixas = faixas.clone();
-                            botao_tocar("p-tocar", ativa && self.tocando, 48.).on_click(cx.listener(
-                                move |este, _, _, cx| {
-                                    if ativa {
-                                        este.tocar(!este.tocando, cx);
-                                    } else {
-                                        este.tocar_lista(faixas.to_vec(), 0, cx);
-                                    }
-                                },
-                            ))
-                        })
+                        .child(self.tocar_colecao("p-tocar", self.pagina.clone(), 48., cx))
                     }),
             )
+            .when_some(erro, |d, erro| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(12.))
+                        .px(px(26.))
+                        .child(div().max_w(px(460.)).text_size(px(13.5)).text_color(branco(0.72)).child(erro))
+                        .child(
+                            self.botao_texto("p-tentar", "Tentar de novo")
+                                .on_click(cx.listener(|este, _, _, cx| este.tentar_lista(cx))),
+                        ),
+                )
+            })
             .when(quantas > 0, |d| {
                 d.child(
                     uniform_list(
                         "faixas",
                         quantas,
-                        cx.processor(move |este, visiveis: std::ops::Range<usize>, _, cx| {
-                            visiveis
-                                .map(|linha| este.linha(linha, &da_lista, cx))
-                                .collect::<Vec<_>>()
+                        cx.processor(|este, visiveis: Range<usize>, _, cx| {
+                            este.ver_linhas(visiveis.clone(), false, cx);
+                            visiveis.map(|linha| este.linha(linha, cx)).collect::<Vec<_>>()
                         }),
                     )
                     .track_scroll(&self.lista)
@@ -936,16 +1004,11 @@ impl ByTune {
                     .pb(px(12.)),
                 )
             })
+            .into_any_element()
     }
 
-    fn linha(&self, linha: usize, faixas: &Rc<Vec<usize>>, cx: &mut Context<Self>) -> AnyElement {
-        let f = faixas[linha];
-        let faixa = &FAIXAS[f];
-        let album = &ALBUNS[faixa.album];
-        let atual = self.demo.as_ref().is_some_and(|d| d.posicao == linha) && self.fila_demo_e(faixas);
-        let tinta = if atual { self.destaque() } else { branco(0.94) };
-        let faixas = faixas.clone();
-        div()
+    fn linha(&self, linha: usize, cx: &mut Context<Self>) -> AnyElement {
+        let base = div()
             .id(("linha", linha))
             .group("linha")
             .w_full()
@@ -954,8 +1017,29 @@ impl ByTune {
             .gap(px(14.))
             .h(px(54.))
             .px(px(12.))
-            .rounded(px(11.))
-            .cursor_pointer()
+            .rounded(px(11.));
+        let numero = (linha + 1).to_string();
+        let lista = self.biblioteca.listas.get(&self.pagina);
+        let Some(m) = lista.and_then(|l| l.itens.get(linha)?.as_ref()) else {
+            // Linha que ainda está sendo lida.
+            return base
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .w(px(34.))
+                        .text_size(px(12.5))
+                        .text_color(branco(0.25))
+                        .child(numero),
+                )
+                .child(div().flex_none().size(px(38.)).rounded(px(4.)).bg(branco(0.05)))
+                .child(div().w(px(180.)).h(px(10.)).rounded_full().bg(branco(0.05)))
+                .into_any_element();
+        };
+        let atual = !m.uri.is_empty() && self.atual.as_ref().is_some_and(|a| a.uri == m.uri);
+        let tinta = if atual { self.destaque() } else { branco(0.94) };
+        base.cursor_pointer()
             .when(atual, |d| d.bg(branco(0.075)))
             .hover(|s| s.bg(branco(0.07)))
             .child(
@@ -969,15 +1053,11 @@ impl ByTune {
                     .h(px(20.))
                     .text_size(px(12.5))
                     .text_color(branco(0.45))
-                    .child(
-                        div()
-                            .group_hover("linha", |s| s.opacity(0.))
-                            .child(if atual {
-                                icone("marca", 15., tinta).into_any_element()
-                            } else {
-                                (linha + 1).to_string().into_any_element()
-                            }),
-                    )
+                    .child(div().group_hover("linha", |s| s.opacity(0.)).child(if atual {
+                        icone("marca", 15., tinta).into_any_element()
+                    } else {
+                        numero.into_any_element()
+                    }))
                     .child(
                         div()
                             .absolute()
@@ -994,8 +1074,8 @@ impl ByTune {
                             )),
                     ),
             )
-            .child(self.capa_album(faixa.album, 38.))
-            .child(duas_linhas(faixa.titulo, album.artista, tinta))
+            .child(self.capa(Some(m), 38.))
+            .child(duas_linhas(m.titulo.clone(), m.artista.clone(), tinta))
             .child(
                 div()
                     .flex_1()
@@ -1003,9 +1083,12 @@ impl ByTune {
                     .truncate()
                     .text_size(px(12.5))
                     .text_color(branco(0.5))
-                    .child(album.titulo),
+                    .child(m.album.clone()),
             )
-            .child(self.coracao(("l-curtir", linha), f, 15., cx))
+            .child(
+                // Espaço fixo: a coluna do álbum não pode andar quando o coração aparece.
+                div().flex_none().size(px(29.)).children(self.coracao(("l-curtir", linha), &m.uri, 15., cx)),
+            )
             .child(
                 div()
                     .flex_none()
@@ -1014,20 +1097,31 @@ impl ByTune {
                     .justify_end()
                     .text_size(px(12.5))
                     .text_color(branco(0.5))
-                    .child(tempo(faixa.segundos)),
+                    .child(tempo(m.segundos as u32)),
             )
             .on_click(cx.listener(move |este, _, _, cx| {
                 if atual {
                     este.tocar(!este.tocando, cx);
                 } else {
-                    este.tocar_lista(faixas.to_vec(), linha, cx);
+                    este.tocar_pagina(este.pagina.clone(), Some(linha), cx);
                 }
             }))
             .into_any_element()
     }
 
     fn painel_fila(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let aviso = if self.demo.is_some() && self.aleatorio {
+        let antes = self.ver_anteriores;
+        let aba = |id: &'static str, nome: &'static str, acesa: bool| {
+            titulo(nome, 15.)
+                .id(id)
+                .cursor_pointer()
+                .text_color(branco(if acesa { 0.96 } else { 0.42 }))
+                .hover(|s| s.text_color(branco(0.8)))
+        };
+        let itens = if antes { &self.anteriores } else { &self.seguintes };
+        let aviso = if antes {
+            self.anteriores.is_empty().then(|| "O que você ouvir aparece aqui.".into())
+        } else if self.demo.is_some() && self.aleatorio {
             Some("Aleatório ligado: a ordem real vai mudar.".into())
         } else if self.seguintes.is_empty() {
             Some(match self.atual {
@@ -1052,7 +1146,23 @@ impl ByTune {
                     .pr(px(10.))
                     .pt(px(12.))
                     .pb(px(6.))
-                    .child(titulo("A seguir", 16.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(14.))
+                            .child(aba("f-seguir", "A seguir", !antes).on_click(cx.listener(
+                                |este, _, _, cx| {
+                                    este.ver_anteriores = false;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(aba("f-antes", "Tocadas", antes).on_click(cx.listener(
+                                |este, _, _, cx| {
+                                    este.ver_anteriores = true;
+                                    cx.notify();
+                                },
+                            ))),
+                    )
                     .child(botao("f-fechar", "fechar", 13., branco(0.6)).on_click(cx.listener(
                         |este, _, _, cx| {
                             este.ver_fila = false;
@@ -1079,7 +1189,7 @@ impl ByTune {
                     .overflow_y_scroll()
                     .px(px(10.))
                     .pb(px(10.))
-                    .children(self.seguintes.iter().enumerate().map(|(i, m)| {
+                    .children(itens.iter().enumerate().map(|(i, m)| {
                         div()
                             .id(("fila", i))
                             .flex()
@@ -1087,11 +1197,13 @@ impl ByTune {
                             .gap(px(11.))
                             .p(px(6.))
                             .rounded(px(11.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(branco(0.08)))
                             .child(self.capa(Some(m), 38.))
                             .child(duas_linhas(m.titulo.clone(), m.artista.clone(), branco(0.9)))
-                            .on_click(cx.listener(move |este, _, _, cx| este.pular_para(i, cx)))
+                            .when(!antes, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(branco(0.08)))
+                                    .on_click(cx.listener(move |este, _, _, cx| este.pular_para(i, cx)))
+                            })
                     })),
             )
     }
@@ -1214,7 +1326,7 @@ impl ByTune {
 
     fn player(&self, estreito: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (nome, artista) = self.nome_e_artista();
-        let faixa_demo = self.demo.as_ref().map(|d| d.fila[d.posicao]);
+        let coracao = self.atual.as_ref().and_then(|m| self.coracao("c-curtir", &m.uri, 16., cx));
         painel((self.escuro + 0.1).min(1.))
             .flex()
             .flex_none()
@@ -1229,13 +1341,26 @@ impl ByTune {
                     .min_w_0()
                     .items_center()
                     .gap(px(13.))
-                    .child(self.capa(self.atual.as_ref(), 58.))
+                    .child(
+                        div()
+                            .id("c-capa")
+                            .flex_none()
+                            .cursor_pointer()
+                            .child(self.capa(self.atual.as_ref(), 58.))
+                            .on_click(cx.listener(|este, _, _, cx| {
+                                if este.pagina == Pagina::Agora {
+                                    este.voltar(cx);
+                                } else {
+                                    este.ir(Pagina::Agora, cx);
+                                }
+                            })),
+                    )
                     .child(
                         duas_linhas(nome, artista, branco(0.96))
                             .flex_none()
-                            .max_w(px(if faixa_demo.is_some() { 170. } else { 210. })),
+                            .max_w(px(170.)),
                     )
-                    .when_some(faixa_demo, |d, f| d.child(self.coracao("c-curtir", f, 16., cx))),
+                    .children(coracao),
             )
             .child(
                 div()
@@ -1387,7 +1512,7 @@ impl ByTune {
                 inset: false,
             }])
             .occlude()
-            .child(titulo("Aparência", 16.))
+            .child(titulo("Ajustes", 16.))
             .child(rotulo("Fundo da janela"))
             .child(grupo().children(vidros.map(|(id, nome, vidro)| {
                 opcao(id, nome, self.vidro == vidro).on_click(
@@ -1402,6 +1527,27 @@ impl ByTune {
                     cx.notify();
                 }))
             })))
+            .when(self.demo.is_none() && self.biblioteca.acesso == Acesso::Pronto, |d| {
+                d.child(div().h(px(1.)).my(px(5.)).bg(branco(0.08)))
+                    .child(rotulo("Biblioteca do Spotify"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.botao_texto("b-atualizar", "Atualizar").on_click(cx.listener(
+                                |este, _, _, cx| {
+                                    este.ver_ajustes = false;
+                                    este.atualizar_biblioteca(cx);
+                                },
+                            )))
+                            .child(self.botao_texto("b-sair", "Desconectar").on_click(cx.listener(
+                                |este, _, _, cx| {
+                                    este.ver_ajustes = false;
+                                    este.desconectar(cx);
+                                },
+                            ))),
+                    )
+            })
     }
 }
 
@@ -1448,7 +1594,7 @@ impl Render for ByTune {
                     "left" if ctrl => este.anterior(cx),
                     "up" if ctrl => este.mudar_volume(0.05, cx),
                     "down" if ctrl => este.mudar_volume(-0.05, cx),
-                    "k" if ctrl && este.demo.is_some() => {
+                    "k" if ctrl => {
                         window.focus(&este.foco_busca, cx);
                         este.ir(Pagina::Busca, cx);
                     }
@@ -1470,11 +1616,7 @@ impl Render for ByTune {
                     .gap(px(10.))
                     .px(px(12.))
                     .when(largura >= 780., |d| {
-                        if self.demo.is_some() {
-                            d.child(self.lateral(cx))
-                        } else {
-                            d.child(self.lateral_ao_vivo())
-                        }
+                        d.child(self.lateral(cx))
                     })
                     .child(
                         painel(self.escuro)
@@ -1484,6 +1626,21 @@ impl Render for ByTune {
                     )
                     .when(self.ver_fila && !estreito, |d| d.child(self.painel_fila(cx))),
             )
+            .when_some(self.aviso.clone(), |d, aviso| {
+                d.child(
+                    div().flex().flex_none().justify_center().pt(px(10.)).child(
+                        div()
+                            .max_w(px(620.))
+                            .px(px(18.))
+                            .py(px(9.))
+                            .rounded(px(18.))
+                            .bg(branco(0.94))
+                            .text_size(px(13.))
+                            .text_color(preto(1.))
+                            .child(aviso),
+                    ),
+                )
+            })
             .child(div().flex_none().p(px(12.)).pt(px(10.)).child(self.player(estreito, cx)))
             .when(self.ver_ajustes, |d| {
                 // Cobre a janela inteira: clicar em qualquer lugar fora da caixa fecha.

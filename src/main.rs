@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod biblioteca;
 mod busca;
 mod capas;
+mod conta;
 mod dados;
 mod estado;
 mod musica;

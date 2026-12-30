@@ -175,6 +175,12 @@ impl Pasta {
         self.0.join("dados")
     }
 
+    /// Nome do ByTune para a API do Spotify.
+    pub fn aparelho(&self) -> Option<String> {
+        let id = fs::read_to_string(self.dados().join(".device_id")).ok()?;
+        Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+    }
+
     fn registro(&self) -> PathBuf {
         self.0.join("soloist.log")
     }

@@ -9,14 +9,17 @@ description = "Player de música leve, em dark glass"
 gpui = { version = "0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform = { version = "0.3.0", default-features = false }
 anyhow = "1"
+base64 = "0.23"
 async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"] }
 futures = "0.3"
+getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 smol = "2"
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.dev]
 debug = "line-tables-only"

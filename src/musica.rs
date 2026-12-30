@@ -80,6 +80,7 @@ impl Musica {
 /// De onde a música está saindo: playlist, álbum, artista.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Origem {
+    pub uri: SharedString,
     pub tipo: &'static str,
     pub nome: SharedString,
 }
@@ -97,7 +98,7 @@ impl Origem {
             "show" => "Do podcast",
             _ => "De",
         };
-        Some(Self { tipo, nome: nome.clone().into() })
+        Some(Self { uri: e.uri.clone().into(), tipo, nome: nome.clone().into() })
     }
 }
 

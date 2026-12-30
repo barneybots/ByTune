@@ -34,7 +34,15 @@ impl ByTune {
             self.marcado_desde = Some(inicio);
         }
         self.ir(Pagina::Busca, cx);
+        self.digitou_busca(cx);
         cx.notify();
+    }
+
+    pub fn colar_busca(&mut self, cx: &mut Context<Self>) {
+        if let Some(texto) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            let linha: String = texto.lines().next().unwrap_or_default().chars().take(200).collect();
+            self.trocar_texto(&linha, false, cx);
+        }
     }
 
     pub fn apagar_letra(&mut self, tudo: bool, cx: &mut Context<Self>) {
@@ -44,6 +52,7 @@ impl ByTune {
         } else {
             self.busca.pop();
         }
+        self.digitou_busca(cx);
         cx.notify();
     }
 }

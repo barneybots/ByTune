@@ -3,7 +3,6 @@
 
 use std::{
     cell::Cell,
-    collections::HashSet,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -18,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    biblioteca::Biblioteca,
     capas::{self, Capas},
     dados,
     musica::{Musica, Origem, nome_da_qualidade},
@@ -25,18 +25,22 @@ use crate::{
     soloist::{self, Conexao, Evento, Mensagem, NaFila, Pasta, Posicao},
 };
 
+pub const PLAYLISTS_NO_INICIO: usize = 6;
+pub const ALBUNS_NO_INICIO: usize = 12;
 const PASSO: Duration = Duration::from_millis(250);
 /// Quantas músicas da fila o app pede e mostra.
 const TAMANHO_FILA: usize = 40;
 const TAMANHO_ANTERIORES: usize = 15;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Pagina {
     Inicio,
+    Agora,
     Busca,
     Curtidas,
-    Playlist(usize),
-    Album(usize),
+    /// Endereço da playlist no Spotify.
+    Playlist(SharedString),
+    Album(SharedString),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,16 +100,16 @@ impl Ajustes {
     }
 }
 
-/// Fila da demonstração, com índices de `dados::FAIXAS`.
+/// Fila da demonstração.
 pub struct Demo {
-    pub fila: Vec<usize>,
-    pub posicao: usize,
-    pub curtidas: HashSet<usize>,
+    fila: Vec<Musica>,
+    posicao: usize,
     sorteio: u32,
 }
 
 pub struct ByTune {
     pub demo: Option<Demo>,
+    pub biblioteca: Biblioteca,
     pub conexao: Conexao,
     pub atual: Option<Musica>,
     pub seguintes: Vec<Musica>,
@@ -123,6 +127,8 @@ pub struct ByTune {
     pub aleatorio: bool,
     pub repetir: Repetir,
     pub ver_fila: bool,
+    pub ver_anteriores: bool,
+    pub aviso: Option<SharedString>,
     pub ver_ajustes: bool,
     pub ver_albuns: bool,
     pub mini: bool,
@@ -136,6 +142,7 @@ pub struct ByTune {
     pub area_volume: Rc<Cell<Bounds<Pixels>>>,
     pub arrasto: Option<Barra>,
     pub lista: UniformListScrollHandle,
+    pub lista_menu: UniformListScrollHandle,
     pub rolagem: ScrollHandle,
     pub capas_demo: Vec<Arc<Image>>,
     pub miniaturas_demo: Vec<Arc<Image>>,
@@ -149,6 +156,7 @@ pub struct ByTune {
     tamanho_normal: Size<Pixels>,
     relogio: Option<Task<()>>,
     ligacao: Option<Task<()>>,
+    fim_do_aviso: Option<Task<()>>,
 }
 
 impl ByTune {
@@ -163,11 +171,11 @@ impl ByTune {
         window.focus(&foco, cx);
         let mut este = Self {
             demo: demo.then(|| Demo {
-                fila: dados::PLAYLISTS[0].faixas.to_vec(),
+                fila: dados::PLAYLISTS[0].faixas.iter().map(|&f| Musica::da_demo(f)).collect(),
                 posicao: 0,
-                curtidas: (0..dados::FAIXAS.len()).step_by(3).collect(),
                 sorteio: 0x9e37_79b9,
             }),
+            biblioteca: if demo { Biblioteca::da_demo() } else { Biblioteca::default() },
             conexao: if demo { Conexao::Pronto } else { Conexao::Ligando },
             atual: None,
             seguintes: Vec::new(),
@@ -184,6 +192,8 @@ impl ByTune {
             aleatorio: false,
             repetir: Repetir::Nao,
             ver_fila: true,
+            ver_anteriores: false,
+            aviso: None,
             ver_ajustes: false,
             ver_albuns: false,
             mini: false,
@@ -197,6 +207,7 @@ impl ByTune {
             area_volume: Rc::default(),
             arrasto: None,
             lista: UniformListScrollHandle::new(),
+            lista_menu: UniformListScrollHandle::new(),
             rolagem: ScrollHandle::new(),
             capas_demo: if demo { recursos::capas() } else { Vec::new() },
             miniaturas_demo: if demo { recursos::miniaturas() } else { Vec::new() },
@@ -209,11 +220,13 @@ impl ByTune {
             tamanho_normal: size(px(1240.), px(800.)),
             relogio: None,
             ligacao: None,
+            fim_do_aviso: None,
         };
         if demo {
             este.espelhar_demo();
         } else {
             este.ligar(cx);
+            este.iniciar_biblioteca(cx);
         }
         let entidade = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -275,6 +288,7 @@ impl ByTune {
     }
 
     fn receber(&mut self, evento: Evento, cx: &mut Context<Self>) {
+        let antes = self.atual.as_ref().map(|m| m.uri.clone());
         match evento {
             Evento::Conexao(conexao) => {
                 if conexao != Conexao::Pronto {
@@ -289,6 +303,9 @@ impl ByTune {
                 }
             }
             Evento::Mensagem(mensagem) => self.aplicar(*mensagem, cx),
+        }
+        if self.atual.as_ref().map(|m| &m.uri) != antes.as_ref() {
+            self.conferir_atual(cx);
         }
         self.atualizar_capas(cx);
         cx.notify();
@@ -337,6 +354,34 @@ impl ByTune {
             }
             Mensagem::Outra => {}
         }
+    }
+
+    /// Recado curto acima do player, que some sozinho.
+    pub fn avisar(&mut self, texto: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.aviso = Some(texto.into());
+        self.fim_do_aviso = Some(cx.spawn(async move |este, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = este.update(cx, |este, cx| {
+                este.aviso = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn aparelho(&self) -> Option<String> {
+        self.pasta.as_ref()?.aparelho()
+    }
+
+    pub fn ativar(&self) {
+        self.enviar(json!({ "command": "activate" }));
+    }
+
+    pub fn tocar_uri(&self, uri: &str) {
+        if !self.ativo {
+            self.ativar();
+        }
+        self.enviar(json!({ "command": "play", "uri": uri }));
     }
 
     fn pedir_fila(&mut self) {
@@ -390,7 +435,7 @@ impl ByTune {
         }
     }
 
-    fn atualizar_capas(&mut self, cx: &mut Context<Self>) {
+    pub fn atualizar_capas(&mut self, cx: &mut Context<Self>) {
         let mut precisa: Vec<SharedString> = Vec::new();
         if let Some(m) = &self.atual {
             precisa.extend(m.capa_pequena.clone());
@@ -398,6 +443,19 @@ impl ByTune {
         }
         // A próxima já vem grande, para a troca de música não piscar.
         precisa.extend(self.seguintes.first().and_then(|m| m.capa_grande.clone()));
+        let b = &self.biblioteca;
+        let colecoes = if self.ver_albuns { &b.albuns } else { &b.playlists };
+        let menu = colecoes.iter().skip(b.visiveis_menu.start).take(b.visiveis_menu.len());
+        precisa.extend(menu.filter_map(|c| c.capa_pequena.clone()));
+        if self.pagina == Pagina::Inicio {
+            precisa.extend(b.playlists.iter().take(PLAYLISTS_NO_INICIO).filter_map(|c| c.capa_pequena.clone()));
+            precisa.extend(b.albuns.iter().take(ALBUNS_NO_INICIO).filter_map(|c| c.capa_media.clone()));
+        }
+        precisa.extend(b.colecao(&self.pagina).and_then(|c| c.capa_media.clone()));
+        if let Some(lista) = b.listas.get(&self.pagina) {
+            let linhas = lista.itens.iter().skip(b.visiveis.start).take(b.visiveis.len());
+            precisa.extend(linhas.flatten().filter_map(|m| m.capa_pequena.clone()));
+        }
         let listas = self.seguintes.iter().chain(&self.anteriores);
         precisa.extend(listas.filter_map(|m| m.capa_pequena.clone()));
         for imagem in self.capas.manter(precisa) {
@@ -430,13 +488,16 @@ impl ByTune {
 
     /// Cor da capa que está tocando; branco quando não há capa.
     pub fn destaque(&self) -> Hsla {
-        let Some(url) = self.atual.as_ref().and_then(|m| m.capa_pequena.as_ref()) else {
-            return hsla(0., 0., 0.92, 1.);
-        };
+        self.cor_da_capa(self.atual.as_ref().and_then(|m| m.capa_pequena.as_ref()))
+    }
+
+    pub fn cor_da_capa(&self, url: Option<&SharedString>) -> Hsla {
+        let neutra = hsla(0., 0., 0.92, 1.);
+        let Some(url) = url else { return neutra };
         if let Some(n) = album_demo(url) {
             return rgb(dados::ALBUNS[n].cor).into();
         }
-        self.capas.pegar(url).map_or(hsla(0., 0., 0.92, 1.), |c| c.cor)
+        self.capas.pegar(url).map_or(neutra, |c| c.cor)
     }
 
     // ---- Navegação ----
@@ -445,7 +506,7 @@ impl ByTune {
         if self.pagina == pagina {
             return;
         }
-        self.historico.push(self.pagina);
+        self.historico.push(self.pagina.clone());
         self.mostrar(pagina, cx);
     }
 
@@ -455,10 +516,13 @@ impl ByTune {
         }
     }
 
-    fn mostrar(&mut self, pagina: Pagina, cx: &mut Context<Self>) {
+    pub fn mostrar(&mut self, pagina: Pagina, cx: &mut Context<Self>) {
         self.pagina = pagina;
         self.lista = UniformListScrollHandle::new();
         self.rolagem = ScrollHandle::new();
+        self.abriu_pagina();
+        self.garantir_lista(cx);
+        self.atualizar_capas(cx);
         cx.notify();
     }
 
@@ -645,46 +709,18 @@ impl ByTune {
 
     // ---- Demonstração ----
 
-    pub fn curtida_demo(&self, faixa: usize) -> bool {
-        self.demo.as_ref().is_some_and(|d| d.curtidas.contains(&faixa))
-    }
-
-    pub fn curtir(&mut self, faixa: usize, cx: &mut Context<Self>) {
-        if let Some(demo) = &mut self.demo
-            && !demo.curtidas.remove(&faixa)
-        {
-            demo.curtidas.insert(faixa);
-        }
-        cx.notify();
-    }
-
-    pub fn fila_demo_e(&self, faixas: &[usize]) -> bool {
-        self.demo.as_ref().is_some_and(|d| d.fila == faixas)
-    }
-
-    /// Músicas da página aberta, na ordem em que aparecem.
-    pub fn faixas_da_pagina(&self) -> Vec<usize> {
-        match self.pagina {
-            Pagina::Inicio => Vec::new(),
-            Pagina::Busca => dados::buscar(&self.busca),
-            Pagina::Curtidas => (0..dados::TOTAL_CURTIDAS).map(dados::curtida).collect(),
-            Pagina::Playlist(p) => dados::PLAYLISTS[p].faixas.to_vec(),
-            Pagina::Album(a) => dados::faixas_do_album(a),
-        }
-    }
-
-    pub fn tocar_lista(&mut self, faixas: Vec<usize>, posicao: usize, cx: &mut Context<Self>) {
+    pub fn tocar_fila_demo(&mut self, fila: Vec<Musica>, posicao: usize, cx: &mut Context<Self>) {
         let Some(demo) = &mut self.demo else { return };
-        if posicao >= faixas.len() {
+        if posicao >= fila.len() {
             return;
         }
-        demo.fila = faixas;
+        demo.fila = fila;
         self.tocar_posicao(posicao, cx);
     }
 
     fn tocar_posicao(&mut self, posicao: usize, cx: &mut Context<Self>) {
         let Some(demo) = &mut self.demo else { return };
-        demo.posicao = posicao.min(demo.fila.len() - 1);
+        demo.posicao = posicao.min(demo.fila.len().saturating_sub(1));
         self.espelhar_demo();
         self.marcar(0.);
         self.mudar_tocando(true, cx);
@@ -693,10 +729,10 @@ impl ByTune {
     fn espelhar_demo(&mut self) {
         let Some(demo) = &self.demo else { return };
         let (antes, resto) = demo.fila.split_at(demo.posicao);
-        self.atual = resto.first().map(|&f| Musica::da_demo(f));
-        self.seguintes = resto.iter().skip(1).take(TAMANHO_FILA).map(|&f| Musica::da_demo(f)).collect();
+        self.atual = resto.first().cloned();
+        self.seguintes = resto.iter().skip(1).take(TAMANHO_FILA).cloned().collect();
         self.anteriores =
-            antes.iter().rev().take(TAMANHO_ANTERIORES).map(|&f| Musica::da_demo(f)).collect();
+            antes.iter().rev().take(TAMANHO_ANTERIORES).cloned().collect();
     }
 
     fn andar_demo(&mut self) {
