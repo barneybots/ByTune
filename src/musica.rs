@@ -12,6 +12,8 @@ pub struct Musica {
     pub uri: SharedString,
     pub titulo: SharedString,
     pub artista: SharedString,
+    /// Endereço e nome do primeiro artista, para abrir a página dele.
+    pub autor: Option<(SharedString, SharedString)>,
     pub album: SharedString,
     pub segundos: f32,
     pub capa_pequena: Option<SharedString>,
@@ -37,10 +39,16 @@ impl Musica {
             .map(|c| c.entity.decorations.identity.name.as_str())
             .filter(|n| !n.is_empty())
             .collect();
+        let autor = d
+            .creators
+            .first()
+            .filter(|c| c.entity.uri.starts_with("spotify:artist:"))
+            .map(|c| (c.entity.uri.clone().into(), c.entity.decorations.identity.name.clone().into()));
         let titulo = if d.identity.name.is_empty() { "Sem nome ainda".into() } else { d.identity.name.clone() };
         Some(Self {
             titulo: titulo.into(),
             artista: artistas.join(", ").into(),
+            autor,
             album: d
                 .parent
                 .as_ref()
@@ -69,6 +77,7 @@ impl Musica {
             uri: format!("demo:{faixa}").into(),
             titulo: f.titulo.into(),
             artista: album.artista.into(),
+            autor: None,
             album: album.titulo.into(),
             segundos: f.segundos as f32,
             capa_pequena: capa.clone(),

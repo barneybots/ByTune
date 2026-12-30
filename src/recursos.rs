@@ -21,7 +21,7 @@ macro_rules! icones {
 icones!(
     "tocar", "pausar", "proxima", "anterior", "aleatorio", "repetir", "repetir1", "coracao",
     "coracao-cheio", "inicio", "buscar", "fila", "volume", "mudo", "mini", "ampliar", "ajustes",
-    "voltar", "fechar", "minimizar", "maximizar", "relogio", "marca",
+    "voltar", "fechar", "minimizar", "maximizar", "relogio", "marca", "mais",
 );
 
 impl AssetSource for Recursos {

@@ -21,7 +21,8 @@ use ureq::{Agent, Body, http::Response};
 const API: &str = "https://api.spotify.com/v1";
 const TOKEN: &str = "https://accounts.spotify.com/api/token";
 const PERMISSOES: &str = "playlist-read-private playlist-read-collaborative user-library-read \
-                          user-library-modify user-modify-playback-state";
+                          user-library-modify user-modify-playback-state user-top-read \
+                          user-read-recently-played";
 const ESPERA_LOGIN: Duration = Duration::from_secs(300);
 const MAXIMO_RESPOSTA: u64 = 8 * 1024 * 1024;
 
@@ -321,6 +322,11 @@ impl Conta {
         })
     }
 
+    /// Client ID, para liberar uma permissão nova sem colar tudo outra vez.
+    pub fn cliente(&self) -> &str {
+        &self.cliente
+    }
+
     pub fn esquecer() {
         cofre::apagar();
     }
@@ -435,13 +441,32 @@ impl Conta {
         self.ler(&format!("/albums/{}/tracks?limit={FOLHA_ALBUM}&offset={inicio}", codificar(id)))
     }
 
-    pub fn buscar(&self, texto: &str, inicio: usize) -> Result<Folha<FaixaApi>, Falha> {
-        #[derive(Deserialize)]
-        struct Achados {
-            tracks: Option<Folha<FaixaApi>>,
-        }
-        let caminho = format!("/search?type=track&limit={FOLHA_BUSCA}&offset={inicio}&q={}", codificar(texto));
-        Ok(self.ler::<Achados>(&caminho)?.tracks.unwrap_or_default())
+    /// `tipo` é `track`, `artist`, `album` ou `playlist`; só o campo dele vem preenchido.
+    pub fn buscar(&self, texto: &str, tipo: &str, inicio: usize) -> Result<Achados, Falha> {
+        self.ler(&format!("/search?type={tipo}&limit={FOLHA_BUSCA}&offset={inicio}&q={}", codificar(texto)))
+    }
+
+    pub fn artista(&self, id: &str) -> Result<ArtistaApi, Falha> {
+        self.ler(&format!("/artists/{}", codificar(id)))
+    }
+
+    pub fn albuns_do_artista(&self, id: &str, inicio: usize) -> Result<Folha<AlbumApi>, Falha> {
+        self.ler(&format!(
+            "/artists/{}/albums?include_groups=album,single&limit={FOLHA_BUSCA}&offset={inicio}",
+            codificar(id)
+        ))
+    }
+
+    /// As mais ouvidas do último mês.
+    pub fn mais_ouvidas(&self, inicio: usize) -> Result<Folha<FaixaApi>, Falha> {
+        self.ler(&format!("/me/top/tracks?time_range=short_term&limit={FOLHA_CURTIDAS}&offset={inicio}"))
+    }
+
+    /// As últimas 50. O Spotify não guarda mais que isso para outros apps.
+    pub fn recentes(&self) -> Result<Folha<ItemLista>, Falha> {
+        let mut f: Folha<ItemLista> = self.ler(&format!("/me/player/recently-played?limit={FOLHA_CURTIDAS}"))?;
+        f.total = f.items.len();
+        Ok(f)
     }
 
     /// Diz quais músicas estão nas Curtidas. No máximo 40 por vez.
@@ -505,6 +530,8 @@ pub struct Imagem {
 #[serde(default)]
 pub struct Autor {
     #[serde(deserialize_with = "ou_vazio")]
+    pub uri: String,
+    #[serde(deserialize_with = "ou_vazio")]
     pub name: String,
     #[serde(deserialize_with = "ou_vazio")]
     pub display_name: String,
@@ -527,6 +554,25 @@ pub struct PlaylistApi {
     pub owner: Option<Autor>,
     pub items: Option<Total>,
     pub tracks: Option<Total>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Achados {
+    pub tracks: Option<Folha<FaixaApi>>,
+    pub artists: Option<Folha<ArtistaApi>>,
+    pub albums: Option<Folha<AlbumApi>>,
+    pub playlists: Option<Folha<PlaylistApi>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ArtistaApi {
+    pub uri: String,
+    #[serde(deserialize_with = "ou_vazio")]
+    pub name: String,
+    #[serde(deserialize_with = "ou_vazio")]
+    pub images: Vec<Imagem>,
 }
 
 #[derive(Deserialize, Default)]

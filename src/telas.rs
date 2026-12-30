@@ -3,21 +3,22 @@
 //! Regra das capas: nunca cortar, desfocar nem pôr nada por cima.
 //! A cor da capa pode tingir o vidro.
 
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 use gpui::{
-    AnyElement, Background, BoxShadow, Context, CursorStyle, Div, ElementInputHandler, FontWeight,
+    Animation, AnimationExt, AnyElement, Background, BoxShadow, Context, CursorStyle, Div, ElementInputHandler, FontWeight,
     Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Render, SharedString,
-    Stateful, Svg, Window, WindowControlArea, canvas, div, hsla, img, linear_color_stop,
+    Stateful, Svg, Window, WindowControlArea, canvas, div, ease_out_quint, hsla, img, linear_color_stop,
     linear_gradient, point, prelude::*, px, rgb, svg, uniform_list, UniformListScrollHandle, ClipboardItem,
 };
 
 use crate::{
-    biblioteca::{Acesso, Colecao, PAINEL, RETORNO},
+    biblioteca::{Aba, Acesso, Colecao, PAINEL, RETORNO},
     dados::{milhar, tempo},
     estado::{
         ALBUNS_NO_INICIO, Barra, ByTune, PLAYLISTS_NO_INICIO, Pagina, Repetir, Vidro, album_demo,
     },
+    instalar::{PAGINA_DA_CHAVE, PAGINA_DO_SOLOIST},
     musica::Musica,
     soloist::Conexao,
 };
@@ -108,6 +109,25 @@ fn botao_tocar(id: impl Into<gpui::ElementId>, tocando: bool, tamanho: f32) -> S
             tamanho * 0.42,
             preto(1.),
         ))
+}
+
+/// Pílula de escolher uma aba.
+fn pilula(id: &'static str, rotulo: &'static str, acesa: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(12.))
+        .h(px(26.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_full()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .bg(branco(if acesa { 0.94 } else { 0.08 }))
+        .text_color(if acesa { preto(1.) } else { branco(0.72) })
+        .when(!acesa, |d| d.hover(|s| s.bg(branco(0.14))))
+        .child(rotulo)
 }
 
 fn titulo(texto: impl Into<SharedString>, tamanho: f32) -> Div {
@@ -355,21 +375,7 @@ impl ByTune {
 
     fn lateral(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let aba = |id: &'static str, rotulo: &'static str, albuns: bool, cx: &mut Context<Self>| {
-            let acesa = self.ver_albuns == albuns;
-            div()
-                .id(id)
-                .px(px(12.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .cursor_pointer()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .bg(branco(if acesa { 0.94 } else { 0.08 }))
-                .text_color(if acesa { preto(1.) } else { branco(0.72) })
-                .when(!acesa, |d| d.hover(|s| s.bg(branco(0.14))))
-                .child(rotulo)
+            pilula(id, rotulo, self.ver_albuns == albuns)
                 .on_click(cx.listener(move |este, _, _, cx| {
                     este.ver_albuns = albuns;
                     este.lista_menu = UniformListScrollHandle::new();
@@ -507,6 +513,24 @@ impl ByTune {
         Some(logo.into_any_element())
     }
 
+    /// O botão principal de um recado.
+    fn botao_forte(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
+        self.botao_texto(id, texto).bg(branco(0.94)).text_color(preto(1.)).hover(|s| s.bg(branco(1.)))
+    }
+
+    /// Linha de artista e álbum; clicar abre a página do artista.
+    fn linha_artista(&self, id: &'static str, m: &Musica, texto: SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let linha = div().id(id).max_w_full().truncate().child(texto);
+        let Some((uri, nome)) = m.autor.clone().filter(|_| self.biblioteca.acesso == Acesso::Pronto) else {
+            return linha.into_any_element();
+        };
+        linha
+            .cursor_pointer()
+            .hover(|s| s.text_color(branco(1.)))
+            .on_click(cx.listener(move |este, _, _, cx| este.abrir_artista(uri.clone(), nome.clone(), cx)))
+            .into_any_element()
+    }
+
     fn botao_texto(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
         div()
             .id(id)
@@ -528,18 +552,81 @@ impl ByTune {
     /// A música de agora em tamanho grande, ou o que falta para o som funcionar.
     fn agora(&self, cx: &mut Context<Self>) -> AnyElement {
         let parear = "Abra o Spotify neste PC ou no celular (na mesma rede), toque uma música e escolha “ByTune” na lista de aparelhos.";
+        if let Some(parte) = self.baixando {
+            return self
+                .recado("Baixando o Soloist…", format!("{parte}% de uns 10 MB, direto do Spotify.").into(), None)
+                .into_any_element();
+        }
+        let baixar = |id: &'static str, nome: &'static str| {
+            self.botao_forte(id, nome).on_click(cx.listener(|este, _, _, cx| este.baixar_soloist(cx)))
+        };
+        let chave = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(8.))
+                .child(
+                    self.botao_texto("s-pagina", "1. Gerar a chave no Spotify")
+                        .on_click(|_, _, cx| cx.open_url(PAGINA_DA_CHAVE)),
+                )
+                .child(
+                    self.botao_forte("s-colar", "2. Colar a chave")
+                        .on_click(cx.listener(|este, _, _, cx| este.colar_chave(cx))),
+                )
+                .into_any_element()
+        };
         match (&self.conexao, &self.atual) {
+            (Conexao::SemPrograma, _) => {
+                let botoes = div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(self.botao_texto("s-sobre", "O que é?").on_click(|_, _, cx| cx.open_url(PAGINA_DO_SOLOIST)))
+                    .child(baixar("s-baixar", "Baixar do Spotify"));
+                self.recado(
+                    "Falta o som",
+                    "Quem toca a música é o Soloist, um programa do próprio Spotify. São uns 10 MB. \
+                     Ao baixar, valem os termos de uso do Spotify."
+                        .into(),
+                    Some(botoes.into_any_element()),
+                )
+                .into_any_element()
+            }
+            (Conexao::Vencido, _) => self
+                .recado(
+                    "Hora de atualizar o som",
+                    "Cada versão do Soloist dura 90 dias, e esta venceu. A nova vem direto do Spotify.".into(),
+                    Some(baixar("s-atualizar", "Atualizar agora").into_any_element()),
+                )
+                .into_any_element(),
+            (Conexao::SemChave, _) => self
+                .recado(
+                    "Falta a sua chave",
+                    "O Spotify dá uma chave do Soloist para cada pessoa com Premium. Gere a sua, copie e volte para cá. \
+                     Ela fica só neste PC."
+                        .into(),
+                    Some(chave()),
+                )
+                .into_any_element(),
+            (Conexao::ChaveRecusada, _) => self
+                .recado("O Spotify recusou a chave", "Gere outra na página do Soloist e cole aqui.".into(), Some(chave()))
+                .into_any_element(),
             (Conexao::Ligando, _) => {
                 self.recado("Ligando o som…", "Leva alguns segundos.".into(), None).into_any_element()
             }
             (Conexao::SemConta, _) => {
-                self.recado("Falta conectar a sua conta", parear.into(), None).into_any_element()
+                let trocar = self.botao_texto("s-trocar", "Trocar a chave").on_click(cx.listener(|este, _, _, cx| {
+                    este.conexao = Conexao::SemChave;
+                    cx.notify();
+                }));
+                self.recado("Falta conectar a sua conta", parear.into(), Some(trocar.into_any_element()))
+                    .into_any_element()
             }
             (Conexao::Erro(motivo), _) => {
                 let tentar = self
                     .botao_texto("v-tentar", "Tentar de novo")
                     .on_click(cx.listener(|este, _, _, cx| este.ligar(cx)));
-                self.recado("O som não ligou", motivo.clone().into(), Some(tentar)).into_any_element()
+                self.recado("O som não ligou", motivo.clone().into(), Some(tentar.into_any_element())).into_any_element()
             }
             (Conexao::Pronto, None) => {
                 self.recado("Nada tocando", parear.into(), None).into_any_element()
@@ -552,7 +639,7 @@ impl ByTune {
         &self,
         nome: &'static str,
         texto: SharedString,
-        acao: Option<Stateful<Div>>,
+        acao: Option<AnyElement>,
     ) -> impl IntoElement {
         div()
             .size_full()
@@ -632,10 +719,9 @@ impl ByTune {
                         div()
                             .mt(px(8.))
                             .max_w_full()
-                            .truncate()
                             .text_size(px(14.5))
                             .text_color(branco(0.75))
-                            .child(detalhe),
+                            .child(self.linha_artista("v-artista", m, detalhe, cx)),
                     )
                     .child(
                         div()
@@ -694,6 +780,31 @@ impl ByTune {
                     .pb(px(26.))
                     .gap(px(14.))
                     .when(!conectada, |d| d.child(self.conectar(cx)))
+                    .when(conectada && self.demo.is_none(), |d| {
+                        d.child(
+                            div()
+                                .grid()
+                                .grid_cols(2)
+                                .gap(px(10.))
+                                .mb(px(8.))
+                                .child(self.cartao_escuta(
+                                    0,
+                                    "marca",
+                                    "Mais ouvidas",
+                                    "No último mês",
+                                    Pagina::MaisOuvidas,
+                                    cx,
+                                ))
+                                .child(self.cartao_escuta(
+                                    1,
+                                    "relogio",
+                                    "Ouvidas há pouco",
+                                    "As últimas 50",
+                                    Pagina::Recentes,
+                                    cx,
+                                )),
+                        )
+                    })
                     .when(!b.playlists.is_empty(), |d| {
                         let cartoes = b.playlists.iter().take(PLAYLISTS_NO_INICIO).enumerate();
                         d.child(titulo("Suas playlists", 19.)).child(
@@ -759,10 +870,11 @@ impl ByTune {
                     .child(
                         div()
                             .mt(px(6.))
-                            .truncate()
+                            .flex()
+                            .min_w_0()
                             .text_size(px(14.))
                             .text_color(branco(0.7))
-                            .child(detalhe),
+                            .child(self.linha_artista("h-artista", m, detalhe, cx)),
                     )
                     .child(
                         div()
@@ -782,6 +894,42 @@ impl ByTune {
                             }),
                     ),
             )
+    }
+
+    fn cartao_escuta(
+        &self,
+        i: usize,
+        desenho: &'static str,
+        nome: &'static str,
+        detalhe: &'static str,
+        pagina: Pagina,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(("escuta", i))
+            .flex()
+            .items_center()
+            .gap(px(13.))
+            .p(px(9.))
+            .min_w_0()
+            .rounded(px(13.))
+            .bg(branco(0.055))
+            .cursor_pointer()
+            .hover(|s| s.bg(branco(0.11)))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(52.))
+                    .rounded(px(4.))
+                    .bg(branco(0.07))
+                    .child(icone(desenho, 22., self.destaque())),
+            )
+            .child(duas_linhas(nome, detalhe, branco(0.95)))
+            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina.clone(), cx)))
+            .into_any_element()
     }
 
     fn cartao_playlist(&self, i: usize, c: &Colecao, cx: &mut Context<Self>) -> AnyElement {
@@ -806,7 +954,7 @@ impl ByTune {
     }
 
     fn cartao_album(&self, i: usize, c: &Colecao, cx: &mut Context<Self>) -> AnyElement {
-        let pagina = Pagina::Album(c.uri.clone());
+        let aberta = c.clone();
         div()
             .id(("album", i))
             .flex()
@@ -819,7 +967,7 @@ impl ByTune {
             .hover(|s| s.bg(branco(0.08)))
             .child(self.capa_de(c.capa_media.as_ref(), 132.))
             .child(div().flex().child(duas_linhas(c.nome.clone(), c.descricao.clone(), branco(0.95))))
-            .on_click(cx.listener(move |este, _, _, cx| este.ir(pagina.clone(), cx)))
+            .on_click(cx.listener(move |este, _, _, cx| este.abrir_colecao(aberta.clone(), cx)))
             .into_any_element()
     }
 
@@ -878,10 +1026,7 @@ impl ByTune {
                         },
                     )))
                     .child(
-                        self.botao_texto("k-colar", "3. Colar o Client ID")
-                            .bg(branco(0.94))
-                            .text_color(preto(1.))
-                            .hover(|s| s.bg(branco(1.)))
+                        self.botao_forte("k-colar", "3. Colar o Client ID")
                             .on_click(cx.listener(|este, _, _, cx| este.colar_cliente(cx))),
                     ),
             )
@@ -942,13 +1087,31 @@ impl ByTune {
         if self.biblioteca.acesso != Acesso::Pronto {
             return div().size_full().p(px(26.)).child(self.conectar(cx)).into_any_element();
         }
-        let lista = self.biblioteca.listas.get(&self.pagina);
+        let aba = self.biblioteca.aba(&self.pagina);
+        let abas: &[(&'static str, &'static str, Aba)] = match self.pagina {
+            _ if self.demo.is_some() => &[],
+            Pagina::Busca if !self.busca.trim().is_empty() => &[
+                ("g-musicas", "Músicas", Aba::Musicas),
+                ("g-artistas", "Artistas", Aba::Artistas),
+                ("g-albuns", "Álbuns", Aba::Albuns),
+                ("g-playlists", "Playlists", Aba::Playlists),
+            ],
+            Pagina::Artista(_) => {
+                &[("g-musicas", "Músicas", Aba::Musicas), ("g-albuns", "Álbuns e singles", Aba::Albuns)]
+            }
+            _ => &[],
+        };
+        let em_grade = aba != Aba::Musicas && !abas.is_empty();
+        let lista = self.biblioteca.listas.get(&self.pagina).filter(|_| !em_grade);
+        let falta_liberar = lista.is_some_and(|l| l.falta_liberar);
         let quantas = lista.map_or(0, |l| l.itens.len());
         let lendo = lista.is_some_and(|l| !l.iniciada && l.erro.is_none());
         let erro = lista.and_then(|l| l.erro.clone());
         let busca = self.busca.trim();
         let resumo = if lendo {
             "Carregando…".to_owned()
+        } else if erro.is_some() && quantas == 0 {
+            String::new()
         } else {
             let nome = if quantas == 1 { "música" } else { "músicas" };
             let inteira = lista.filter(|l| l.itens.iter().all(Option::is_some));
@@ -962,8 +1125,12 @@ impl ByTune {
         let colecao = self.biblioteca.colecao(&self.pagina);
         let (nome, detalhe): (SharedString, String) = match (&self.pagina, colecao) {
             (Pagina::Album(_), Some(c)) => (c.nome.clone(), format!("{} · {resumo}", c.descricao)),
+            (Pagina::Artista(_), Some(c)) => (c.nome.clone(), "Artista".to_owned()),
             (_, Some(c)) => (c.nome.clone(), if lendo { resumo } else { c.descricao.to_string() }),
             (Pagina::Curtidas, _) => ("Curtidas".into(), resumo),
+            (Pagina::MaisOuvidas, _) => ("Mais ouvidas no último mês".into(), resumo),
+            (Pagina::Recentes, _) => ("Ouvidas há pouco".into(), resumo),
+            (Pagina::Busca, _) if em_grade => (format!("“{busca}”").into(), "Resultados no Spotify".to_owned()),
             (Pagina::Busca, _) if busca.is_empty() => {
                 ("Buscar".into(), "Digite no campo do topo: música, artista ou álbum.".to_owned())
             }
@@ -977,7 +1144,8 @@ impl ByTune {
         let capa = colecao.and_then(|c| c.capa_media.clone());
         let tinta = colecao.map_or(branco(1.), |c| self.cor_da_capa(c.capa_media.as_ref()));
         // Uma playlist que o Spotify não deixa ler ainda pode ser tocada inteira.
-        let da_para_tocar = quantas > 0 || matches!(self.pagina, Pagina::Playlist(_)) && colecao.is_some();
+        let da_para_tocar =
+            quantas > 0 || matches!(self.pagina, Pagina::Playlist(_) | Pagina::Artista(_)) && colecao.is_some();
         div()
             .size_full()
             .flex()
@@ -1018,6 +1186,15 @@ impl ByTune {
                         .child(self.tocar_colecao("p-tocar", self.pagina.clone(), 48., cx))
                     }),
             )
+            .when(!abas.is_empty(), |d| {
+                d.child(div().flex().flex_none().gap(px(6.)).px(px(26.)).pb(px(12.)).children(abas.iter().map(
+                    |&(id, nome, qual)| {
+                        pilula(id, nome, aba == qual)
+                            .on_click(cx.listener(move |este, _, _, cx| este.mudar_aba(qual, cx)))
+                    },
+                )))
+            })
+            .when(em_grade, |d| d.child(self.grade(aba, cx)))
             .when_some(erro, |d, erro| {
                 d.child(
                     div()
@@ -1027,10 +1204,13 @@ impl ByTune {
                         .gap(px(12.))
                         .px(px(26.))
                         .child(div().max_w(px(460.)).text_size(px(13.5)).text_color(branco(0.72)).child(erro))
-                        .child(
+                        .child(if falta_liberar {
+                            self.botao_forte("p-liberar", "Liberar no Spotify")
+                                .on_click(cx.listener(|este, _, _, cx| este.liberar(cx)))
+                        } else {
                             self.botao_texto("p-tentar", "Tentar de novo")
-                                .on_click(cx.listener(|este, _, _, cx| este.tentar_lista(cx))),
-                        ),
+                                .on_click(cx.listener(|este, _, _, cx| este.tentar_lista(cx)))
+                        }),
                 )
             })
             .when(quantas > 0, |d| {
@@ -1050,6 +1230,58 @@ impl ByTune {
                     .pb(px(12.)),
                 )
             })
+            .into_any_element()
+    }
+
+    /// Artistas, álbuns ou playlists em cartões.
+    fn grade(&self, aba: Aba, cx: &mut Context<Self>) -> AnyElement {
+        let recado = |t: SharedString| div().px(px(26.)).text_size(px(13.5)).text_color(branco(0.62)).child(t);
+        let Some(g) = self.biblioteca.grades.get(&(self.pagina.clone(), aba)) else {
+            return recado("Carregando…".into()).into_any_element();
+        };
+        if g.itens.is_empty() {
+            let texto = match &g.erro {
+                Some(erro) => erro.clone(),
+                None if g.pedindo => "Carregando…".into(),
+                None => "Nada por aqui.".into(),
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(12.))
+                .child(recado(texto))
+                .when(g.erro.is_some(), |d| {
+                    d.child(
+                        self.botao_texto("g-tentar", "Tentar de novo")
+                            .ml(px(26.))
+                            .on_click(cx.listener(|este, _, _, cx| este.garantir_grade(true, cx))),
+                    )
+                })
+                .into_any_element();
+        }
+        div()
+            .id("grade")
+            .track_scroll(&self.rolagem)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .px(px(17.))
+                    .children(g.itens.iter().enumerate().map(|(i, c)| self.cartao_album(i, c, cx))),
+            )
+            .children(g.erro.clone().map(|e| recado(e).pt(px(10.))))
+            .child(div().flex().px(px(26.)).py(px(16.)).when(g.tem_mais || g.erro.is_some(), |d| {
+                let nome = if g.pedindo { "Carregando…" } else { "Ver mais" };
+                d.child(
+                    self.botao_texto("g-mais", nome)
+                        .on_click(cx.listener(|este, _, _, cx| este.garantir_grade(true, cx))),
+                )
+            }))
             .into_any_element()
     }
 
@@ -1131,6 +1363,27 @@ impl ByTune {
                     .text_color(branco(0.5))
                     .child(m.album.clone()),
             )
+            .when(self.demo.is_none() && m.uri.starts_with("spotify:track:"), |d| {
+                let (uri, nome) = (m.uri.clone(), m.titulo.clone());
+                d.child(
+                    div()
+                        .id(("l-fila", linha))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(29.))
+                        .rounded_full()
+                        .opacity(0.)
+                        .group_hover("linha", |s| s.opacity(1.))
+                        .hover(|s| s.bg(branco(0.1)))
+                        .child(icone("mais", 15., branco(0.7)))
+                        .on_click(cx.listener(move |este, _, _, cx| {
+                            cx.stop_propagation();
+                            este.enfileirar(uri.clone(), nome.clone(), cx);
+                        })),
+                )
+            })
             .child(
                 // Espaço fixo: a coluna do álbum não pode andar quando o coração aparece.
                 div().flex_none().size(px(29.)).children(self.coracao(("l-curtir", linha), &m.uri, 15., cx)),
@@ -1580,6 +1833,33 @@ impl ByTune {
                     cx.notify();
                 }))
             })))
+            .when(self.demo.is_none(), |d| {
+                d.child(rotulo("Ao fechar a janela").mt(px(4.))).child(
+                    grupo()
+                        .child(
+                            opcao("j-encerrar", "Encerrar", !self.bandeja)
+                                .on_click(cx.listener(|este, _, _, cx| este.mudar_bandeja(false, cx))),
+                        )
+                        .child(
+                            opcao("j-bandeja", "Seguir tocando", self.bandeja)
+                                .on_click(cx.listener(|este, _, _, cx| este.mudar_bandeja(true, cx))),
+                        ),
+                )
+            })
+            .when_some(self.dias, |d, dias| {
+                let texto = match dias {
+                    ..0 => "Som: o Soloist venceu".to_owned(),
+                    0 => "Som: o Soloist vence hoje".to_owned(),
+                    1 => "Som: o Soloist vence amanhã".to_owned(),
+                    n => format!("Som: o Soloist vence em {n} dias"),
+                };
+                d.child(div().h(px(1.)).my(px(5.)).bg(branco(0.08)))
+                    .child(div().text_size(px(12.5)).text_color(branco(0.62)).child(texto))
+                    .child(div().flex().child(
+                        self.botao_texto("s-renovar", "Atualizar o Soloist")
+                            .on_click(cx.listener(|este, _, _, cx| este.baixar_soloist(cx))),
+                    ))
+            })
             .when(self.demo.is_none() && self.biblioteca.acesso == Acesso::Pronto, |d| {
                 d.child(div().h(px(1.)).my(px(5.)).bg(branco(0.08)))
                     .child(rotulo("Biblioteca do Spotify"))
@@ -1675,7 +1955,11 @@ impl Render for ByTune {
                         painel(self.escuro)
                             .flex_1()
                             .min_w_0()
-                            .child(self.conteudo(cx)),
+                            .child(div().size_full().child(self.conteudo(cx)).with_animation(
+                                ("pagina", self.trocas),
+                                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                                |d, parte| d.opacity(0.25 + 0.75 * parte),
+                            )),
                     )
                     .when(self.ver_fila && !estreito, |d| d.child(self.painel_fila(cx))),
             )

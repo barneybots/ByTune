@@ -24,7 +24,7 @@ use windows::Win32::{
     },
 };
 
-const SEM_JANELA: u32 = 0x0800_0000;
+pub const SEM_JANELA: u32 = 0x0800_0000;
 const CODIGO_VENCIDO: i32 = 10;
 const ESPERA_PORTA: Duration = Duration::from_secs(15);
 const ESPERA_LOGIN: Duration = Duration::from_secs(8);
@@ -32,6 +32,13 @@ const ESPERA_LOGIN: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Conexao {
     Ligando,
+    /// O programa ainda não foi baixado.
+    SemPrograma,
+    /// Passou dos 90 dias.
+    Vencido,
+    SemChave,
+    /// O Spotify não aceitou a chave guardada.
+    ChaveRecusada,
     SemConta,
     Pronto,
     Erro(String),
@@ -97,6 +104,8 @@ pub struct Opcoes {
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct NaFila {
+    /// `context`, `queue` ou `autoplay`, que é o que o Spotify emenda quando a lista acaba.
+    pub source: String,
     pub item: Entidade,
 }
 
@@ -154,24 +163,46 @@ pub struct Duracao {
 pub struct Pasta(PathBuf);
 
 impl Pasta {
-    /// Procura `soloist/app/soloist.exe` ao lado do ByTune e nas pastas acima dele.
-    pub fn achar() -> Option<Self> {
+    /// Procura `soloist/app/soloist.exe` ao lado do ByTune e nas pastas acima dele. Sem nenhuma,
+    /// usa a pasta de dados do usuário, que é a do ByTune instalado.
+    pub fn achar() -> Self {
         if let Some(pasta) = std::env::var_os("BYTUNE_SOLOIST") {
-            return Some(Self(pasta.into()));
+            return Self(pasta.into());
         }
-        let exe = std::env::current_exe().ok()?;
-        exe.ancestors()
+        let exe = std::env::current_exe().unwrap_or_default();
+        let perto = exe
+            .ancestors()
             .skip(1)
             .map(|p| p.join("soloist"))
-            .find(|p| p.join("app/soloist.exe").is_file())
-            .map(Self)
+            .find(|p| p.join("app/soloist.exe").is_file());
+        Self(perto.unwrap_or_else(|| {
+            let dados = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+            dados.join("ByTune").join("soloist")
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn em(pasta: PathBuf) -> Self {
+        Self(pasta)
+    }
+
+    pub fn app(&self) -> PathBuf {
+        self.0.join("app")
+    }
+
+    pub fn programa(&self) -> PathBuf {
+        self.app().join("soloist.exe")
+    }
+
+    pub fn tem_chave(&self) -> bool {
+        fs::metadata(self.dados().join("credentials/api_key")).is_ok_and(|m| m.len() > 0)
     }
 
     pub fn ajustes(&self) -> PathBuf {
         self.0.join("ajustes.json")
     }
 
-    fn dados(&self) -> PathBuf {
+    pub fn dados(&self) -> PathBuf {
         self.0.join("dados")
     }
 
@@ -207,7 +238,7 @@ impl Processo {
         let _ = fs::remove_file(dados.join("ws.port"));
         let _ = fs::remove_file(dados.join("ws.addr"));
         let registro = File::create(pasta.registro()).context("não criei o registro do Soloist")?;
-        let filho = Command::new(pasta.0.join("app/soloist.exe"))
+        let filho = Command::new(pasta.programa())
             .args(["-n", "ByTune", "-z", "500", "--ws", "127.0.0.1:0", "-i", &volume.to_string()])
             .arg("-D")
             .arg(&dados)
@@ -278,8 +309,11 @@ pub async fn manter(
             falhas = 0;
         }
         falhas += 1;
-        let definitivo = erro.downcast_ref::<Definitivo>().is_some();
-        if definitivo || falhas > 3 {
+        if let Some(Definitivo(situacao)) = erro.downcast_ref::<Definitivo>() {
+            let _ = eventos.unbounded_send(Evento::Conexao(situacao.clone()));
+            return;
+        }
+        if falhas > 3 {
             let _ = eventos.unbounded_send(Evento::Conexao(Conexao::Erro(format!("{erro}"))));
             return;
         }
@@ -289,11 +323,11 @@ pub async fn manter(
 
 /// Erro que tentar de novo não resolve.
 #[derive(Debug)]
-struct Definitivo(String);
+struct Definitivo(Conexao);
 
 impl std::fmt::Display for Definitivo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{:?}", self.0)
     }
 }
 
@@ -341,11 +375,7 @@ async fn abrir(pasta: &Pasta, volume: u8) -> Result<(Option<Processo>, Canal)> {
 
 fn motivo_da_saida(codigo: i32, registro: &Path) -> anyhow::Error {
     if codigo == CODIGO_VENCIDO {
-        return Definitivo(
-            "Esta versão do Soloist venceu. Ela dura 90 dias; é preciso baixar a nova no site do Spotify."
-                .into(),
-        )
-        .into();
+        return Definitivo(Conexao::Vencido).into();
     }
     if chave_recusada(registro) {
         return recusa();
@@ -359,8 +389,7 @@ fn chave_recusada(registro: &Path) -> bool {
 }
 
 fn recusa() -> anyhow::Error {
-    Definitivo("O Spotify recusou a chave do Soloist. Gere outra no painel e salve de novo.".into())
-        .into()
+    Definitivo(Conexao::ChaveRecusada).into()
 }
 
 async fn sessao(

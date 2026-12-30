@@ -6,8 +6,10 @@ mod capas;
 mod conta;
 mod dados;
 mod estado;
+mod instalar;
 mod musica;
 mod recursos;
+mod sistema;
 mod soloist;
 mod telas;
 
@@ -15,7 +17,10 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*
 
 fn main() {
     let demo = std::env::args().any(|a| a == "--demo");
-    let pasta = if demo { None } else { soloist::Pasta::achar() };
+    if !demo && !sistema::sou_o_unico() {
+        return;
+    }
+    let pasta = (!demo).then(soloist::Pasta::achar);
     let ajustes = estado::Ajustes::ler(pasta.as_ref());
     gpui_platform::application()
         .with_assets(recursos::Recursos)

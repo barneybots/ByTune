@@ -10,7 +10,7 @@ use std::{
 
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    Bounds, Context, FocusHandle, Hsla, Image, Pixels, Point, ScrollHandle, SharedString, Size,
+    Bounds, ClipboardItem, Context, FocusHandle, Hsla, Image, Pixels, Point, ScrollHandle, SharedString, Size,
     Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, hsla, px, rgb, size,
 };
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,10 @@ use serde_json::json;
 use crate::{
     biblioteca::Biblioteca,
     capas::{self, Capas},
-    dados,
+    dados, instalar,
     musica::{Musica, Origem, nome_da_qualidade},
     recursos,
+    sistema::{self, Acao, Midia},
     soloist::{self, Conexao, Evento, Mensagem, NaFila, Pasta, Posicao},
 };
 
@@ -41,6 +42,9 @@ pub enum Pagina {
     /// Endereço da playlist no Spotify.
     Playlist(SharedString),
     Album(SharedString),
+    Artista(SharedString),
+    MaisOuvidas,
+    Recentes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,11 +84,13 @@ pub struct Ajustes {
     pub vidro: Vidro,
     pub escuro: f32,
     pub volume: f32,
+    /// Fechar a janela deixa a música tocando, com o ícone perto do relógio.
+    pub bandeja: bool,
 }
 
 impl Default for Ajustes {
     fn default() -> Self {
-        Self { vidro: Vidro::Desfocado, escuro: 0.5, volume: 0.4 }
+        Self { vidro: Vidro::Desfocado, escuro: 0.5, volume: 0.4, bandeja: false }
     }
 }
 
@@ -120,6 +126,8 @@ pub struct ByTune {
     pub ativo: bool,
     pub pagina: Pagina,
     pub historico: Vec<Pagina>,
+    /// Conta as trocas de página, para a nova aparecer suave.
+    pub trocas: usize,
     pub tocando: bool,
     pub segundos: f32,
     pub volume: f32,
@@ -134,6 +142,9 @@ pub struct ByTune {
     pub mini: bool,
     pub vidro: Vidro,
     pub escuro: f32,
+    pub bandeja: bool,
+    /// Guardada na bandeja: nada é desenhado e só as capas da música ficam na memória.
+    pub escondida: bool,
     pub busca: String,
     pub marcado_desde: Option<usize>,
     pub foco_busca: FocusHandle,
@@ -147,7 +158,14 @@ pub struct ByTune {
     pub capas_demo: Vec<Arc<Image>>,
     pub miniaturas_demo: Vec<Arc<Image>>,
     pub capas: Capas,
+    /// Quanto já baixou do Soloist, de 0 a 100.
+    pub baixando: Option<u8>,
+    /// Dias até o Soloist vencer.
+    pub dias: Option<i64>,
     pasta: Option<Pasta>,
+    midia: Option<Midia>,
+    janela: Option<isize>,
+    acoes: Option<Task<()>>,
     comandos: Option<mpsc::UnboundedSender<String>>,
     pedi_fila: bool,
     /// Segundo da música no instante marcado; a posição atual é calculada a partir daqui.
@@ -185,6 +203,7 @@ impl ByTune {
             ativo: demo,
             pagina: Pagina::Inicio,
             historico: Vec::new(),
+            trocas: 0,
             tocando: false,
             segundos: 0.,
             volume: ajustes.volume,
@@ -199,6 +218,8 @@ impl ByTune {
             mini: false,
             vidro: ajustes.vidro,
             escuro: ajustes.escuro,
+            bandeja: ajustes.bandeja,
+            escondida: false,
             busca: String::new(),
             marcado_desde: None,
             foco_busca: cx.focus_handle(),
@@ -212,7 +233,12 @@ impl ByTune {
             capas_demo: if demo { recursos::capas() } else { Vec::new() },
             miniaturas_demo: if demo { recursos::miniaturas() } else { Vec::new() },
             capas: Capas::default(),
+            baixando: None,
+            dias: None,
             pasta,
+            midia: None,
+            janela: sistema::janela(window),
+            acoes: None,
             comandos: None,
             pedi_fila: false,
             marco: (Instant::now(), 0.),
@@ -225,20 +251,102 @@ impl ByTune {
         if demo {
             este.espelhar_demo();
         } else {
+            este.ligar_ao_windows(cx);
             este.ligar(cx);
             este.iniciar_biblioteca(cx);
         }
         let entidade = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = entidade.update(cx, |este, _| este.salvar_ajustes());
-            true
+            entidade
+                .update(cx, |este, cx| {
+                    este.salvar_ajustes();
+                    if este.bandeja && este.demo.is_none() {
+                        este.esconder(cx);
+                        return false;
+                    }
+                    sistema::fechar_bandeja();
+                    true
+                })
+                .unwrap_or(true)
         });
         este
     }
 
+    // ---- Windows ----
+
+    fn ligar_ao_windows(&mut self, cx: &mut Context<Self>) {
+        let (envia, mut acoes) = mpsc::unbounded();
+        if let Some(janela) = self.janela {
+            match Midia::nova(janela, envia.clone()) {
+                Ok(midia) => self.midia = Some(midia),
+                Err(erro) => eprintln!("sem teclas de mídia: {erro}"),
+            }
+        }
+        sistema::ouvir_outra_abertura(envia.clone());
+        sistema::abrir_bandeja(envia);
+        self.acoes = Some(cx.spawn(async move |este, cx| {
+            while let Some(acao) = acoes.next().await {
+                if este.update(cx, |este, cx| este.atender(acao, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn atender(&mut self, acao: Acao, cx: &mut Context<Self>) {
+        match acao {
+            Acao::TocarPausar => self.tocar(!self.tocando, cx),
+            Acao::Tocar => self.tocar(true, cx),
+            Acao::Pausar => self.tocar(false, cx),
+            Acao::Proxima => self.proxima(cx),
+            Acao::Anterior => self.anterior(cx),
+            Acao::Mostrar => {
+                if let Some(janela) = self.janela {
+                    sistema::mostrar(janela);
+                }
+                self.escondida = false;
+                self.atualizar_capas(cx);
+                cx.notify();
+            }
+            Acao::Sair => {
+                self.salvar_ajustes();
+                sistema::fechar_bandeja();
+                cx.quit();
+            }
+        }
+    }
+
+    fn esconder(&mut self, cx: &mut Context<Self>) {
+        let Some(janela) = self.janela else { return };
+        self.escondida = true;
+        self.ver_ajustes = false;
+        sistema::esconder(janela);
+        self.atualizar_capas(cx);
+    }
+
+    pub fn mudar_bandeja(&mut self, bandeja: bool, cx: &mut Context<Self>) {
+        self.bandeja = bandeja;
+        self.salvar_ajustes();
+        cx.notify();
+    }
+
+    /// Leva a música de agora para o cartão de mídia e para o ícone perto do relógio.
+    fn contar_ao_windows(&mut self) {
+        let Some(midia) = &mut self.midia else { return };
+        // Quando toca no celular, as teclas do PC não são nossas.
+        midia.atualizar(self.atual.as_ref().filter(|_| self.ativo), self.tocando);
+        sistema::dica_da_bandeja(match &self.atual {
+            Some(m) if self.tocando => format!("{} · {}", m.titulo, m.artista),
+            _ => "ByTune".into(),
+        });
+    }
+
     pub fn salvar_ajustes(&self) {
         let Some(pasta) = &self.pasta else { return };
-        let ajustes = Ajustes { vidro: self.vidro, escuro: self.escuro, volume: self.volume };
+        let ajustes = Ajustes { vidro: self.vidro, escuro: self.escuro, volume: self.volume, bandeja: self.bandeja };
+        if let Some(pai) = pasta.ajustes().parent() {
+            let _ = std::fs::create_dir_all(pai);
+        }
         let gravado = serde_json::to_vec_pretty(&ajustes)
             .map_err(std::io::Error::from)
             .and_then(|bytes| std::fs::write(pasta.ajustes(), bytes));
@@ -251,11 +359,20 @@ impl ByTune {
 
     /// Abre o Soloist e passa a seguir o que ele diz. Serve também para tentar de novo.
     pub fn ligar(&mut self, cx: &mut Context<Self>) {
-        let Some(pasta) = self.pasta.clone() else {
-            self.conexao = Conexao::Erro("Não achei a pasta do Soloist perto do ByTune.".into());
+        let Some(pasta) = self.pasta.clone() else { return };
+        let falta = if !pasta.programa().is_file() {
+            Some(Conexao::SemPrograma)
+        } else if !pasta.tem_chave() {
+            Some(Conexao::SemChave)
+        } else {
+            None
+        };
+        if let Some(falta) = falta {
+            self.conexao = falta;
             cx.notify();
             return;
-        };
+        }
+        self.ver_validade(cx);
         let (envia_comando, comandos) = mpsc::unbounded();
         let (envia_evento, mut eventos) = mpsc::unbounded();
         self.comandos = Some(envia_comando);
@@ -274,6 +391,92 @@ impl ByTune {
             }
         }));
         cx.notify();
+    }
+
+    fn ver_validade(&mut self, cx: &mut Context<Self>) {
+        let Some(pasta) = self.pasta.clone() else { return };
+        let conta = cx.background_executor().spawn(async move {
+            instalar::limpar_antiga(&pasta);
+            instalar::dias_restantes(&pasta)
+        });
+        cx.spawn(async move |este, cx| {
+            let dias = conta.await;
+            let _ = este.update(cx, |este, cx| {
+                este.dias = dias;
+                if let Some(dias) = dias.filter(|d| (0..=instalar::AVISAR_COM).contains(d)) {
+                    let quando = match dias {
+                        0 => "hoje".to_owned(),
+                        1 => "amanhã".to_owned(),
+                        n => format!("em {n} dias"),
+                    };
+                    este.avisar(format!("O Soloist vence {quando}. Atualize nos ajustes, leva alguns segundos."), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Baixa o Soloist do Spotify, na primeira vez ou para trocar a versão, e liga o som de novo.
+    pub fn baixar_soloist(&mut self, cx: &mut Context<Self>) {
+        let Some(pasta) = self.pasta.clone().filter(|_| self.baixando.is_none()) else { return };
+        self.baixando = Some(0);
+        self.ver_ajustes = false;
+        let (envia, mut partes) = mpsc::unbounded();
+        let trabalho = cx.background_executor().spawn(async move {
+            instalar::baixar(&pasta, |parte| {
+                let _ = envia.unbounded_send(parte);
+            })
+        });
+        cx.spawn(async move |este, cx| {
+            while let Some(parte) = partes.next().await {
+                let _ = este.update(cx, |este, cx| {
+                    if este.baixando != Some(parte) {
+                        este.baixando = Some(parte);
+                        cx.notify();
+                    }
+                });
+            }
+            let resultado = trabalho.await;
+            let _ = este.update(cx, |este, cx| {
+                este.baixando = None;
+                match resultado {
+                    Ok(()) => {
+                        // Soltar a ligação antiga encerra o Soloist antigo antes de abrir o novo.
+                        este.comandos = None;
+                        este.ligacao = None;
+                        este.ligar(cx);
+                        este.avisar("Soloist atualizado.", cx);
+                    }
+                    Err(erro) => este.avisar(format!("Não atualizei o Soloist: {erro}."), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Guarda a chave copiada e a tira da área de transferência.
+    pub fn colar_chave(&mut self, cx: &mut Context<Self>) {
+        let Some(pasta) = self.pasta.clone() else { return };
+        let copiado = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let chave = copiado.trim().to_owned();
+        if !instalar::chave_valida(&chave) {
+            self.avisar("O que está copiado não é a chave do Soloist. Gere a chave na página do Spotify e copie.", cx);
+            return;
+        }
+        let trabalho = cx.background_executor().spawn(async move { instalar::guardar_chave(&pasta, &chave) });
+        cx.spawn(async move |este, cx| {
+            let resultado = trabalho.await;
+            let _ = este.update(cx, |este, cx| match resultado {
+                Ok(()) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                    este.ligar(cx);
+                }
+                Err(erro) => este.avisar(format!("Não guardei a chave: {erro}."), cx),
+            });
+        })
+        .detach();
     }
 
     fn enviar(&self, comando: serde_json::Value) {
@@ -308,7 +511,10 @@ impl ByTune {
             self.conferir_atual(cx);
         }
         self.atualizar_capas(cx);
-        cx.notify();
+        self.contar_ao_windows();
+        if !self.escondida {
+            cx.notify();
+        }
     }
 
     fn aplicar(&mut self, mensagem: Mensagem, cx: &mut Context<Self>) {
@@ -342,11 +548,13 @@ impl ByTune {
                 } else {
                     self.pedir_fila();
                 }
+                let acabou = !upcoming.iter().any(|q| q.source != "autoplay");
                 let ler = |itens: Vec<NaFila>, limite: usize| {
                     itens.into_iter().filter_map(|q| Musica::do_soloist(q.item)).take(limite).collect()
                 };
                 self.seguintes = ler(upcoming, TAMANHO_FILA);
                 self.anteriores = ler(previous, TAMANHO_ANTERIORES);
+                self.continuar_lista(acabou, cx);
             }
             Mensagem::Error { message } => {
                 self.pedi_fila = false;
@@ -382,6 +590,20 @@ impl ByTune {
             self.ativar();
         }
         self.enviar(json!({ "command": "play", "uri": uri }));
+    }
+
+    pub fn por_na_fila(&self, uri: &str) {
+        self.enviar(json!({ "command": "add_to_queue", "uri": uri }));
+    }
+
+    /// Botão "+" de uma música.
+    pub fn enfileirar(&mut self, uri: SharedString, titulo: SharedString, cx: &mut Context<Self>) {
+        if self.conexao != Conexao::Pronto || !self.ativo {
+            self.avisar("Toque alguma coisa no ByTune antes de montar a fila.", cx);
+            return;
+        }
+        self.por_na_fila(&uri);
+        self.avisar(format!("“{titulo}” entrou na fila."), cx);
     }
 
     fn pedir_fila(&mut self) {
@@ -441,6 +663,13 @@ impl ByTune {
             precisa.extend(m.capa_pequena.clone());
             precisa.extend(m.capa_grande.clone());
         }
+        if self.escondida {
+            for imagem in self.capas.manter(precisa) {
+                cx.drop_image(imagem, None);
+            }
+            self.baixar_capas(cx);
+            return;
+        }
         // A próxima já vem grande, para a troca de música não piscar.
         precisa.extend(self.seguintes.first().and_then(|m| m.capa_grande.clone()));
         let b = &self.biblioteca;
@@ -452,7 +681,10 @@ impl ByTune {
             precisa.extend(b.albuns.iter().take(ALBUNS_NO_INICIO).filter_map(|c| c.capa_media.clone()));
         }
         precisa.extend(b.colecao(&self.pagina).and_then(|c| c.capa_media.clone()));
-        if let Some(lista) = b.listas.get(&self.pagina) {
+        let aba = b.aba(&self.pagina);
+        if let Some(grade) = b.grades.get(&(self.pagina.clone(), aba)) {
+            precisa.extend(grade.itens.iter().filter_map(|c| c.capa_media.clone()));
+        } else if let Some(lista) = b.listas.get(&self.pagina) {
             let linhas = lista.itens.iter().skip(b.visiveis.start).take(b.visiveis.len());
             precisa.extend(linhas.flatten().filter_map(|m| m.capa_pequena.clone()));
         }
@@ -518,6 +750,7 @@ impl ByTune {
 
     pub fn mostrar(&mut self, pagina: Pagina, cx: &mut Context<Self>) {
         self.pagina = pagina;
+        self.trocas += 1;
         self.lista = UniformListScrollHandle::new();
         self.rolagem = ScrollHandle::new();
         self.abriu_pagina();
@@ -543,6 +776,7 @@ impl ByTune {
             }
         }
         self.mudar_tocando(tocar, cx);
+        self.contar_ao_windows();
     }
 
     /// O relógio só existe enquanto toca, para a janela parada não ser redesenhada à toa.
@@ -574,6 +808,9 @@ impl ByTune {
         self.segundos = agora.min(self.duracao());
         if self.demo.is_some() && agora >= self.duracao() {
             self.fim_da_faixa_demo();
+        }
+        if self.escondida {
+            return;
         }
         cx.notify();
     }

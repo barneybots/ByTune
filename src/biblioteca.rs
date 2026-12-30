@@ -15,7 +15,9 @@ use gpui::{Context, SharedString, Task};
 use serde_json::{Value, json};
 
 use crate::{
-    conta::{self, AlbumApi, Autor, Conta, Entrada, Falha, FaixaApi, Imagem, ItemLista, PlaylistApi},
+    conta::{
+        self, AlbumApi, ArtistaApi, Autor, Conta, Entrada, Falha, FaixaApi, Folha, Imagem, ItemLista, PlaylistApi,
+    },
     dados,
     estado::{ByTune, Pagina},
     musica::Musica,
@@ -29,6 +31,9 @@ const ESPERA_DIGITACAO: Duration = Duration::from_millis(450);
 const MAXIMO_BUSCA: usize = 100;
 /// Quantas músicas vão para a fila ao tocar de um lugar que o Spotify não trata como lista.
 const MAXIMO_FILA: usize = 150;
+/// Quantas entram na fila quando o bloco acaba.
+const BLOCO: usize = 50;
+const MAXIMO_GRADE: usize = 50;
 const LINHAS_INICIAIS: Range<usize> = 0..20;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +54,37 @@ pub struct Colecao {
     pub capa_media: Option<SharedString>,
 }
 
+/// O que a busca e a página de artista mostram.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Aba {
+    #[default]
+    Musicas,
+    Artistas,
+    Albuns,
+    Playlists,
+}
+
+/// Artistas, álbuns ou playlists achados, em cartões.
+#[derive(Default)]
+pub struct Grade {
+    pub itens: Vec<Colecao>,
+    pub iniciada: bool,
+    pub pedindo: bool,
+    /// O Spotify tem mais para mandar.
+    pub tem_mais: bool,
+    pub erro: Option<SharedString>,
+    lidas: usize,
+}
+
+/// Curtidas e busca vão para a fila em blocos. Quando um bloco acaba, o próximo entra sozinho.
+struct Continuacao {
+    fonte: Fonte,
+    proximo: usize,
+    total: usize,
+    /// O que este bloco mandou tocar. Se a música de agora não é daqui, você já mudou de assunto.
+    enviadas: HashSet<String>,
+}
+
 /// Músicas de uma página. `None` é a linha que ainda não foi lida.
 #[derive(Default)]
 pub struct Lista {
@@ -56,6 +92,8 @@ pub struct Lista {
     pub iniciada: bool,
     pub pedindo: bool,
     pub erro: Option<SharedString>,
+    /// Falta uma permissão que o login antigo não pediu.
+    pub falta_liberar: bool,
 }
 
 impl Lista {
@@ -78,6 +116,8 @@ enum Fonte {
     Album(Box<Colecao>),
     Curtidas,
     Busca(String),
+    MaisOuvidas,
+    Recentes,
 }
 
 impl Fonte {
@@ -85,7 +125,7 @@ impl Fonte {
         match self {
             Fonte::Playlist(_) => conta::FOLHA_PLAYLIST,
             Fonte::Album(_) => conta::FOLHA_ALBUM,
-            Fonte::Curtidas => conta::FOLHA_CURTIDAS,
+            Fonte::Curtidas | Fonte::MaisOuvidas | Fonte::Recentes => conta::FOLHA_CURTIDAS,
             Fonte::Busca(_) => conta::FOLHA_BUSCA,
         }
     }
@@ -98,6 +138,7 @@ impl Fonte {
                 .map(|i| i.and_then(|i| i.item.or(i.track)).map_or_else(indisponivel, |f| da_faixa(f, None)))
                 .collect::<Vec<_>>()
         };
+        let solta = |x: Option<FaixaApi>| x.map_or_else(indisponivel, |x| da_faixa(x, None));
         let (total, mut musicas) = match self {
             Fonte::Playlist(id) => {
                 let f = conta.da_playlist(id, inicio)?;
@@ -113,9 +154,16 @@ impl Fonte {
                 (f.total, f.items.into_iter().map(ler).collect())
             }
             Fonte::Busca(texto) => {
-                let f = conta.buscar(texto, inicio)?;
-                let ler = |x: Option<FaixaApi>| x.map_or_else(indisponivel, |x| da_faixa(x, None));
-                (f.total.min(MAXIMO_BUSCA), f.items.into_iter().map(ler).collect())
+                let f = conta.buscar(texto, "track", inicio)?.tracks.unwrap_or_default();
+                (f.total.min(MAXIMO_BUSCA), f.items.into_iter().map(solta).collect())
+            }
+            Fonte::MaisOuvidas => {
+                let f = conta.mais_ouvidas(inicio)?;
+                (f.total, f.items.into_iter().map(solta).collect())
+            }
+            Fonte::Recentes => {
+                let f = conta.recentes()?;
+                (f.total, dos_itens(f.items))
             }
         };
         // Se vier menos do que o prometido, completa: senão a linha vazia seria pedida para sempre.
@@ -136,6 +184,13 @@ pub struct Biblioteca {
     pub visiveis_menu: Range<usize>,
     /// De onde você mandou tocar, para acender o botão certo em Curtidas e Busca.
     pub tocada: Option<Pagina>,
+    /// Aba aberta em cada página que tem abas.
+    pub abas: HashMap<Pagina, Aba>,
+    pub grades: HashMap<(Pagina, Aba), Grade>,
+    /// Artistas, álbuns e playlists abertos pela busca, que não estão na sua biblioteca.
+    avulsas: HashMap<SharedString, Colecao>,
+    continuacao: Option<Continuacao>,
+    continuando: bool,
     conta: Option<Arc<Conta>>,
     cancelar: Option<Arc<AtomicBool>>,
     conferindo: HashSet<SharedString>,
@@ -159,6 +214,11 @@ impl Default for Biblioteca {
             visiveis: LINHAS_INICIAIS,
             visiveis_menu: LINHAS_INICIAIS,
             tocada: None,
+            abas: HashMap::new(),
+            grades: HashMap::new(),
+            avulsas: HashMap::new(),
+            continuacao: None,
+            continuando: false,
             conta: None,
             cancelar: None,
             conferindo: HashSet::new(),
@@ -199,11 +259,17 @@ impl Biblioteca {
     }
 
     pub fn colecao(&self, pagina: &Pagina) -> Option<&Colecao> {
-        match pagina {
-            Pagina::Playlist(uri) => self.playlists.iter().find(|c| c.uri == *uri),
-            Pagina::Album(uri) => self.albuns.iter().find(|c| c.uri == *uri),
-            _ => None,
-        }
+        let (salvas, uri): (&[Colecao], _) = match pagina {
+            Pagina::Playlist(uri) => (&self.playlists, uri),
+            Pagina::Album(uri) => (&self.albuns, uri),
+            Pagina::Artista(uri) => (&[], uri),
+            _ => return None,
+        };
+        salvas.iter().find(|c| c.uri == *uri).or_else(|| self.avulsas.get(uri))
+    }
+
+    pub fn aba(&self, pagina: &Pagina) -> Aba {
+        self.abas.get(pagina).copied().unwrap_or_default()
     }
 }
 
@@ -240,6 +306,11 @@ fn da_faixa(f: FaixaApi, album: Option<&Colecao>) -> Musica {
     Musica {
         titulo: if f.name.is_empty() { "Sem nome".into() } else { f.name.into() },
         artista: nomes(&f.artists).into(),
+        autor: f
+            .artists
+            .first()
+            .filter(|a| a.uri.starts_with("spotify:artist:"))
+            .map(|a| (a.uri.clone().into(), a.name.clone().into())),
         album: album.map_or_else(|| da_api.name.into(), |a| a.nome.clone()),
         segundos: (f.duration_ms / 1000.) as f32,
         capa_pequena: album.map_or_else(|| escolher_capa(&da_api.images, 64), |a| a.capa_pequena.clone()),
@@ -273,6 +344,50 @@ fn do_album(a: AlbumApi) -> Colecao {
     }
 }
 
+fn do_artista(a: ArtistaApi) -> Colecao {
+    Colecao {
+        descricao: "Artista".into(),
+        capa_pequena: escolher_capa(&a.images, 88),
+        capa_media: escolher_capa(&a.images, 160),
+        nome: if a.name.is_empty() { "Sem nome".into() } else { a.name.into() },
+        uri: a.uri.into(),
+    }
+}
+
+/// Lê uma folha de cartões: quantos existem, quantos vieram e os que servem.
+fn ler_grade(
+    conta: &Conta,
+    pagina: &Pagina,
+    aba: Aba,
+    busca: &str,
+    inicio: usize,
+) -> Result<(usize, usize, Vec<Colecao>), Falha> {
+    fn traduzir<T>(f: Folha<T>, ler: fn(T) -> Colecao) -> (usize, usize, Vec<Colecao>) {
+        let vieram = f.items.len();
+        let itens = f.items.into_iter().flatten().map(ler).filter(|c| !c.uri.is_empty()).collect();
+        (f.total, vieram, itens)
+    }
+    if let Pagina::Artista(uri) = pagina {
+        return Ok(traduzir(conta.albuns_do_artista(id_de(uri), inicio)?, do_album));
+    }
+    Ok(match aba {
+        Aba::Artistas => traduzir(conta.buscar(busca, "artist", inicio)?.artists.unwrap_or_default(), do_artista),
+        Aba::Albuns => traduzir(conta.buscar(busca, "album", inicio)?.albums.unwrap_or_default(), do_album),
+        Aba::Playlists => {
+            let (total, vieram, mut itens) =
+                traduzir(conta.buscar(busca, "playlist", inicio)?.playlists.unwrap_or_default(), da_playlist);
+            // A busca não conta as músicas; melhor calar do que dizer zero.
+            for c in &mut itens {
+                if let Some(dono) = c.descricao.strip_suffix("0 músicas").map(|d| d.trim_end_matches(" · ").to_owned()) {
+                    c.descricao = if dono.is_empty() { "Playlist".into() } else { dono.into() };
+                }
+            }
+            (total, vieram, itens)
+        }
+        Aba::Musicas => (0, 0, Vec::new()),
+    })
+}
+
 /// O que dá para mandar tocar. Músicas locais só existem no PC de quem as colocou.
 fn tocavel(uri: &str) -> bool {
     uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:")
@@ -288,6 +403,7 @@ impl ByTune {
     }
 
     fn usar_conta(&mut self, conta: Conta, cx: &mut Context<Self>) {
+        self.biblioteca.listas.clear();
         self.biblioteca.conta = Some(Arc::new(conta));
         self.biblioteca.acesso = Acesso::Pronto;
         self.carregar_biblioteca(cx);
@@ -303,11 +419,36 @@ impl ByTune {
             self.avisar("O que está copiado não é um Client ID. Ele tem 32 letras e números.", cx);
             return;
         }
-        let entrada = match Entrada::nova(&cliente) {
+        self.entrar(&cliente, cx);
+    }
+
+    /// Repete o login com o mesmo Client ID, para o Spotify pedir as permissões que faltam.
+    pub fn liberar(&mut self, cx: &mut Context<Self>) {
+        if let Some(cliente) = self.biblioteca.conta.as_ref().map(|c| c.cliente().to_owned()) {
+            self.entrar(&cliente, cx);
+        }
+    }
+
+    /// O login não foi até o fim. Quem já tinha acesso continua com ele.
+    fn login_falhou(&mut self, motivo: Option<String>, cx: &mut Context<Self>) {
+        match motivo {
+            _ if self.biblioteca.conta.is_none() => {
+                self.biblioteca.acesso = motivo.map_or(Acesso::SemConta, |m| Acesso::Erro(m.into()));
+            }
+            Some(motivo) => {
+                self.biblioteca.acesso = Acesso::Pronto;
+                self.avisar(motivo, cx);
+            }
+            None => self.biblioteca.acesso = Acesso::Pronto,
+        }
+        cx.notify();
+    }
+
+    fn entrar(&mut self, cliente: &str, cx: &mut Context<Self>) {
+        let entrada = match Entrada::nova(cliente) {
             Ok(entrada) => entrada,
             Err(erro) => {
-                self.biblioteca.acesso = Acesso::Erro(format!("Não abri o login: {erro}").into());
-                cx.notify();
+                self.login_falhou(Some(format!("Não abri o login: {erro}")), cx);
                 return;
             }
         };
@@ -327,9 +468,7 @@ impl ByTune {
                 este.biblioteca.cancelar = None;
                 match resultado {
                     Ok(conta) => este.usar_conta(conta, cx),
-                    Err(erro) => {
-                        este.biblioteca.acesso = Acesso::Erro(format!("O login não terminou: {erro}.").into());
-                    }
+                    Err(erro) => este.login_falhou(Some(format!("O login não terminou: {erro}.")), cx),
                 }
                 cx.notify();
             });
@@ -346,8 +485,7 @@ impl ByTune {
 
     pub fn desistir_login(&mut self, cx: &mut Context<Self>) {
         self.cancelar_login();
-        self.biblioteca.acesso = Acesso::SemConta;
-        cx.notify();
+        self.login_falhou(None, cx);
     }
 
     pub fn desconectar(&mut self, cx: &mut Context<Self>) {
@@ -378,6 +516,7 @@ impl ByTune {
     /// Esquece o que foi lido e lê de novo, para pegar mudanças feitas em outro aparelho.
     pub fn atualizar_biblioteca(&mut self, cx: &mut Context<Self>) {
         self.biblioteca.listas.clear();
+        self.biblioteca.grades.clear();
         self.biblioteca.curtidas.clear();
         self.carregar_biblioteca(cx);
         self.garantir_lista(cx);
@@ -471,6 +610,13 @@ impl ByTune {
             Pagina::Playlist(uri) => Fonte::Playlist(id_de(uri).to_owned()),
             Pagina::Album(_) => Fonte::Album(Box::new(self.biblioteca.colecao(pagina)?.clone())),
             Pagina::Curtidas => Fonte::Curtidas,
+            Pagina::MaisOuvidas => Fonte::MaisOuvidas,
+            Pagina::Recentes => Fonte::Recentes,
+            // O Spotify deixou de listar as músicas de um artista; a busca pelo nome faz o papel.
+            Pagina::Artista(_) => {
+                let nome = self.biblioteca.colecao(pagina)?.nome.replace('"', "");
+                Fonte::Busca(format!("artist:\"{nome}\""))
+            }
             Pagina::Busca if !self.biblioteca.busca_feita.is_empty() => {
                 Fonte::Busca(self.biblioteca.busca_feita.clone())
             }
@@ -482,6 +628,10 @@ impl ByTune {
     pub fn garantir_lista(&mut self, cx: &mut Context<Self>) {
         let Some(conta) = self.biblioteca.conta.clone() else { return };
         let pagina = self.pagina.clone();
+        if self.biblioteca.aba(&pagina) != Aba::Musicas {
+            self.garantir_grade(false, cx);
+            return;
+        }
         let Some(fonte) = self.fonte(&pagina) else { return };
         let visiveis = self.biblioteca.visiveis.clone();
         let lista = self.biblioteca.listas.entry(pagina.clone()).or_default();
@@ -527,7 +677,11 @@ impl ByTune {
                     musicas.iter().map(|m| m.uri.clone()).filter(|u| tocavel(u)).collect();
                 match pagina {
                     Pagina::Curtidas => self.biblioteca.curtidas.extend(uris.into_iter().map(|u| (u, true))),
-                    Pagina::Busca => self.conferir_curtidas(uris, cx),
+                    Pagina::Busca | Pagina::Artista(_) | Pagina::MaisOuvidas | Pagina::Recentes => {
+                        for grupo in uris.chunks(40) {
+                            self.conferir_curtidas(grupo.to_vec(), cx);
+                        }
+                    }
                     _ => {}
                 }
                 let lista = self.biblioteca.listas.entry(pagina).or_default();
@@ -541,8 +695,14 @@ impl ByTune {
                              Tente tocar ela inteira pelo botão acima."
                         .into();
                 }
+                let falta_liberar =
+                    falha == Falha::Negado && matches!(pagina, Pagina::MaisOuvidas | Pagina::Recentes);
+                if falta_liberar {
+                    texto = "Falta você liberar esta lista no Spotify. É um clique, uma vez só.".into();
+                }
                 if falha != Falha::Sessao {
                     let lista = self.biblioteca.listas.entry(pagina).or_default();
+                    lista.falta_liberar = falta_liberar;
                     lista.pedindo = false;
                     lista.erro = Some(texto);
                 }
@@ -551,6 +711,112 @@ impl ByTune {
         self.garantir_lista(cx);
         self.atualizar_capas(cx);
         cx.notify();
+    }
+
+    pub fn mudar_aba(&mut self, aba: Aba, cx: &mut Context<Self>) {
+        self.biblioteca.abas.insert(self.pagina.clone(), aba);
+        self.voltar_ao_topo();
+        self.garantir_lista(cx);
+        self.atualizar_capas(cx);
+        cx.notify();
+    }
+
+    /// Lê os cartões da aba aberta; com `mais`, a folha seguinte.
+    pub fn garantir_grade(&mut self, mais: bool, cx: &mut Context<Self>) {
+        let Some(conta) = self.biblioteca.conta.clone() else { return };
+        let pagina = self.pagina.clone();
+        let aba = self.biblioteca.aba(&pagina);
+        let busca = self.biblioteca.busca_feita.clone();
+        if pagina == Pagina::Busca && busca.is_empty() {
+            return;
+        }
+        let chave = (pagina, aba);
+        let grade = self.biblioteca.grades.entry(chave.clone()).or_default();
+        if grade.pedindo || (grade.iniciada && !mais) || (grade.erro.is_some() && !mais) {
+            return;
+        }
+        grade.pedindo = true;
+        grade.erro = None;
+        let inicio = grade.lidas;
+        let geracao = self.biblioteca.geracao;
+        let leitura = {
+            let (chave, busca) = (chave.clone(), busca.clone());
+            cx.background_executor().spawn(async move { ler_grade(&conta, &chave.0, chave.1, &busca, inicio) })
+        };
+        cx.spawn(async move |este, cx| {
+            let lida = leitura.await;
+            let _ = este.update(cx, |este, cx| {
+                let mudou = chave.0 == Pagina::Busca && este.biblioteca.busca_feita != busca;
+                if este.biblioteca.geracao != geracao || mudou {
+                    return;
+                }
+                let lida = lida.map_err(|falha| (falha == Falha::Sessao, este.explicar(&falha, cx)));
+                if matches!(lida, Err((true, _))) {
+                    return;
+                }
+                let grade = este.biblioteca.grades.entry(chave).or_default();
+                grade.pedindo = false;
+                match lida {
+                    Ok((total, vieram, itens)) => {
+                        grade.iniciada = true;
+                        grade.lidas += vieram;
+                        for c in itens {
+                            if !grade.itens.iter().any(|g| g.uri == c.uri) {
+                                grade.itens.push(c);
+                            }
+                        }
+                        grade.tem_mais = vieram > 0 && grade.lidas < total.min(MAXIMO_GRADE);
+                    }
+                    Err((_, texto)) => grade.erro = Some(texto),
+                }
+                este.atualizar_capas(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Abre um cartão da busca, que pode não estar na sua biblioteca.
+    pub fn abrir_colecao(&mut self, colecao: Colecao, cx: &mut Context<Self>) {
+        let uri = colecao.uri.clone();
+        let pagina = match uri.split(':').nth(1) {
+            Some("artist") => Pagina::Artista(uri.clone()),
+            Some("album") => Pagina::Album(uri.clone()),
+            Some("playlist") => Pagina::Playlist(uri.clone()),
+            _ => return,
+        };
+        self.biblioteca.avulsas.insert(uri, colecao);
+        self.ir(pagina, cx);
+    }
+
+    /// Página de um artista a partir do nome dele numa música. A foto vem depois.
+    pub fn abrir_artista(&mut self, uri: SharedString, nome: SharedString, cx: &mut Context<Self>) {
+        let conhecido = self.biblioteca.avulsas.get(&uri).cloned();
+        let sem_foto = conhecido.as_ref().is_none_or(|c| c.capa_media.is_none());
+        let colecao = conhecido.unwrap_or_else(|| Colecao {
+            uri: uri.clone(),
+            nome,
+            descricao: "Artista".into(),
+            ..Colecao::default()
+        });
+        self.abrir_colecao(colecao, cx);
+        let Some(conta) = self.biblioteca.conta.clone().filter(|_| sem_foto) else { return };
+        let id = id_de(&uri).to_owned();
+        let leitura = cx.background_executor().spawn(async move { conta.artista(&id) });
+        cx.spawn(async move |este, cx| {
+            let Ok(artista) = leitura.await else { return };
+            let _ = este.update(cx, |este, cx| {
+                let lido = do_artista(artista);
+                if let Some(c) = este.biblioteca.avulsas.get_mut(&uri) {
+                    c.capa_pequena = lido.capa_pequena;
+                    c.capa_media = lido.capa_media;
+                }
+                este.atualizar_capas(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn tentar_lista(&mut self, cx: &mut Context<Self>) {
@@ -588,6 +854,10 @@ impl ByTune {
         if self.pagina == Pagina::Curtidas && std::mem::take(&mut self.biblioteca.curtidas_mudaram) {
             self.biblioteca.listas.remove(&Pagina::Curtidas);
         }
+        // O que você acabou de ouvir muda a cada visita.
+        if self.pagina == Pagina::Recentes {
+            self.biblioteca.listas.remove(&Pagina::Recentes);
+        }
     }
 
     // ---- Busca ----
@@ -612,6 +882,7 @@ impl ByTune {
         }
         self.biblioteca.busca_feita = texto;
         self.biblioteca.listas.remove(&Pagina::Busca);
+        self.biblioteca.grades.retain(|(pagina, _), _| *pagina != Pagina::Busca);
         self.voltar_ao_topo();
         self.garantir_lista(cx);
         cx.notify();
@@ -696,6 +967,11 @@ impl ByTune {
                 self.origem.as_ref().is_some_and(|o| o.uri == *uri)
             }
             _ => {
+                if let Pagina::Artista(uri) = pagina
+                    && self.origem.as_ref().is_some_and(|o| o.uri == *uri)
+                {
+                    return true;
+                }
                 self.biblioteca.tocada.as_ref() == Some(pagina)
                     && (self.demo.is_some() || self.origem.is_none())
             }
@@ -725,6 +1001,13 @@ impl ByTune {
             (Pagina::Playlist(uri) | Pagina::Album(uri), Some(n)) => {
                 Pedido::Pronto(json!({ "context_uri": uri.as_ref(), "offset": { "position": n } }))
             }
+            (Pagina::Artista(uri), None) => Pedido::Pronto(json!({ "context_uri": uri.as_ref() })),
+            // No aleatório, sorteia da lista inteira em vez de só o bloco a partir da linha.
+            (Pagina::Curtidas, _) if self.aleatorio && itens.len() > MAXIMO_FILA => Pedido::Sortear {
+                fonte: Fonte::Curtidas,
+                total: itens.len(),
+                primeira: linha.and_then(|n| itens.get(n)?.as_ref()).map(|m| m.uri.to_string()),
+            },
             _ => {
                 let inicio = linha.unwrap_or(0);
                 let trecho: Vec<Option<String>> = itens
@@ -740,7 +1023,9 @@ impl ByTune {
         let Some(conta) = self.biblioteca.conta.clone() else { return };
         let aparelho = self.aparelho();
         // O Spotify desliga o aleatório ao receber uma lista solta; quem manda é o seu botão.
-        let religar_aleatorio = self.aleatorio && matches!(pedido, Pedido::Completar { .. });
+        let religar_aleatorio = self.aleatorio && !matches!(pedido, Pedido::Pronto(_));
+        let continuacao = pedido.continuacao(itens.len());
+        self.biblioteca.continuacao = None;
         self.biblioteca.tocada = Some(pagina);
         cx.spawn(async move |este, cx| {
             let preparo = {
@@ -751,7 +1036,12 @@ impl ByTune {
                     Ok::<_, Falha>((corpo, resultado))
                 })
             };
-            let resultado = match preparo.await {
+            let preparado = preparo.await;
+            if let (Ok((corpo, _)), Some(mut c)) = (&preparado, continuacao) {
+                c.enviadas = uris_de(corpo);
+                let _ = este.update(cx, |este, _| este.biblioteca.continuacao = Some(c));
+            }
+            let resultado = match preparado {
                 Ok((corpo, Err(Falha::NaoAchou))) => {
                     // O Spotify ainda não via o ByTune como aparelho: ativa e tenta mais uma vez.
                     let _ = este.update(cx, |este, _| este.ativar());
@@ -782,18 +1072,114 @@ impl ByTune {
         .detach();
         cx.notify();
     }
+
+    /// Chamada quando a fila muda. Se o bloco das Curtidas ou da busca acabou, manda o próximo.
+    pub fn continuar_lista(&mut self, acabou: bool, cx: &mut Context<Self>) {
+        let (Some(c), Some(atual)) = (&self.biblioteca.continuacao, &self.atual) else { return };
+        if !acabou || self.biblioteca.continuando || !self.ativo {
+            return;
+        }
+        if self.origem.is_some() || !c.enviadas.contains(atual.uri.as_ref()) {
+            self.biblioteca.continuacao = None;
+            return;
+        }
+        let Some(conta) = self.biblioteca.conta.clone() else { return };
+        let (fonte, inicio, total) = (c.fonte.clone(), c.proximo, c.total);
+        let pedido = if self.aleatorio {
+            Pedido::Sortear { fonte: fonte.clone(), total, primeira: None }
+        } else if inicio < total {
+            Pedido::Completar { fonte: fonte.clone(), inicio, trecho: vec![None; BLOCO.min(total - inicio)] }
+        } else {
+            self.biblioteca.continuacao = None;
+            return;
+        };
+        self.biblioteca.continuando = true;
+        let geracao = self.biblioteca.geracao;
+        let leitura = cx.background_executor().spawn(async move { pedido.corpo(&conta) });
+        cx.spawn(async move |este, cx| {
+            let lido = leitura.await;
+            let _ = este.update(cx, |este, cx| {
+                if este.biblioteca.geracao != geracao {
+                    return;
+                }
+                este.biblioteca.continuando = false;
+                let ainda = este.atual.as_ref().map(|m| m.uri.to_string());
+                let Some(c) = &mut este.biblioteca.continuacao else { return };
+                match lido {
+                    // Você pode ter trocado de música enquanto a lista era lida.
+                    Ok(corpo) if ainda.is_some_and(|u| c.enviadas.contains(&u)) => {
+                        let uris: Vec<String> = lista_de(&corpo).take(BLOCO).collect();
+                        c.proximo = inicio + BLOCO;
+                        c.enviadas = uris.iter().cloned().chain(este.atual.iter().map(|m| m.uri.to_string())).collect();
+                        for uri in uris {
+                            este.por_na_fila(&uri);
+                        }
+                    }
+                    Ok(_) => este.biblioteca.continuacao = None,
+                    Err(falha) => {
+                        este.biblioteca.continuacao = None;
+                        let texto = este.explicar(&falha, cx);
+                        este.avisar(texto, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn lista_de(corpo: &Value) -> impl Iterator<Item = String> + '_ {
+    corpo["uris"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(str::to_owned))
+}
+
+fn uris_de(corpo: &Value) -> HashSet<String> {
+    lista_de(corpo).collect()
+}
+
+/// Embaralha sem viés (Fisher-Yates) com os números aleatórios do Windows.
+fn embaralhar<T>(itens: &mut [T]) {
+    for i in (1..itens.len()).rev() {
+        let sorteio = getrandom::u32().unwrap_or(i as u32) as usize;
+        itens.swap(i, sorteio % (i + 1));
+    }
 }
 
 enum Pedido {
+    /// Sorteia folhas da lista inteira e mistura as músicas delas.
+    Sortear { fonte: Fonte, total: usize, primeira: Option<String> },
     Pronto(Value),
     /// Curtidas e busca não são listas para o Spotify: vai uma por uma, lendo as que faltam.
     Completar { fonte: Fonte, inicio: usize, trecho: Vec<Option<String>> },
 }
 
 impl Pedido {
+    /// O que ainda sobra da lista depois deste bloco.
+    fn continuacao(&self, total: usize) -> Option<Continuacao> {
+        let (fonte, proximo) = match self {
+            Pedido::Pronto(_) => return None,
+            Pedido::Completar { fonte, inicio, trecho } => (fonte, inicio + trecho.len()),
+            Pedido::Sortear { fonte, .. } => (fonte, 0),
+        };
+        (proximo < total).then(|| Continuacao { fonte: fonte.clone(), proximo, total, enviadas: HashSet::new() })
+    }
+
     fn corpo(self, conta: &Conta) -> Result<Value, Falha> {
         let (fonte, inicio, mut trecho) = match self {
             Pedido::Pronto(corpo) => return Ok(corpo),
+            Pedido::Sortear { fonte, total, primeira } => {
+                let folha = fonte.folha();
+                let mut folhas: Vec<usize> = (0..total.div_ceil(folha)).collect();
+                embaralhar(&mut folhas);
+                let mut uris = Vec::new();
+                for n in folhas.into_iter().take(MAXIMO_FILA / folha) {
+                    uris.extend(fonte.ler(conta, n * folha)?.1.into_iter().map(|m| m.uri.to_string()));
+                }
+                uris.retain(|u| tocavel(u) && Some(u) != primeira.as_ref());
+                embaralhar(&mut uris);
+                uris.splice(0..0, primeira.filter(|u| tocavel(u)));
+                uris.truncate(MAXIMO_FILA);
+                return if uris.is_empty() { Err(sem_musica()) } else { Ok(json!({ "uris": uris })) };
+            }
             Pedido::Completar { fonte, inicio, trecho } => (fonte, inicio, trecho),
         };
         let folha = fonte.folha();
@@ -812,10 +1198,14 @@ impl Pedido {
         }
         let uris: Vec<String> = trecho.into_iter().flatten().filter(|u| tocavel(u)).collect();
         if uris.is_empty() {
-            return Err(Falha::Outra("não há música que dê para tocar aqui".into()));
+            return Err(sem_musica());
         }
         Ok(json!({ "uris": uris }))
     }
+}
+
+fn sem_musica() -> Falha {
+    Falha::Outra("não há música que dê para tocar aqui".into())
 }
 
 #[cfg(test)]
@@ -859,6 +1249,32 @@ mod testes {
         let m = da_faixa(f, Some(&album));
         assert_eq!((m.album.as_ref(), m.segundos), ("Disco", 61.));
         assert_eq!(m.capa_pequena, album.capa_pequena);
+    }
+
+    #[test]
+    fn embaralhar_mantem_tudo_e_muda_a_ordem() {
+        let mut n: Vec<usize> = (0..200).collect();
+        embaralhar(&mut n);
+        assert_ne!(n, (0..200).collect::<Vec<_>>());
+        n.sort();
+        assert_eq!(n, (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn so_continua_quando_sobra_lista() {
+        let bloco = |inicio, n| Pedido::Completar { fonte: Fonte::Curtidas, inicio, trecho: vec![None; n] };
+        assert_eq!(bloco(4, 150).continuacao(1019).unwrap().proximo, 154);
+        assert!(bloco(900, 119).continuacao(1019).is_none());
+        assert!(Pedido::Pronto(json!({})).continuacao(1019).is_none());
+    }
+
+    #[test]
+    fn acha_colecao_aberta_pela_busca() {
+        let mut b = Biblioteca::default();
+        let uri = SharedString::from("spotify:artist:a");
+        assert!(b.colecao(&Pagina::Artista(uri.clone())).is_none());
+        b.avulsas.insert(uri.clone(), Colecao { uri: uri.clone(), ..Default::default() });
+        assert!(b.colecao(&Pagina::Artista(uri)).is_some());
     }
 
     #[test]
