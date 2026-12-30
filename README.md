@@ -112,3 +112,10 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 - [GPUI](https://github.com/zed-industries/gpui), Apache-2.0
 - Space Grotesk, [SIL Open Font License](assets/fontes/OFL.txt)
 - Vários ícones seguem o desenho do [Lucide](https://lucide.dev), ISC
+
+## Licença
+
+O código do ByTune é livre, na [licença MIT](LICENSE): pode usar, mudar e distribuir, mantendo o crédito.
+
+A MIT não cobre o que é de outros: o nome e o logo do Spotify, o Soloist, a fonte Space Grotesk e os
+ícones do Lucide seguem as regras dos donos, citadas acima.

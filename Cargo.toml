@@ -3,6 +3,7 @@ name = "bytune"
 version = "0.2.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "Player de música leve, em dark glass"
 
 [dependencies]
