@@ -1,3 +1,5 @@
+<img src="assets/app/bytune.png" width="96" alt="">
+
 # ByTune
 
 Player leve para o Spotify, nativo em Rust, com visual dark glass. Cerca de 127 MB de RAM tocando
@@ -14,6 +16,12 @@ O ByTune abre o Soloist (player oficial do Spotify) para o som e usa a API do Sp
 
 ```powershell
 cargo run --release
+```
+
+Para pôr o ByTune no Menu Iniciar:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ferramentas\atalho.ps1
 ```
 
 Com `-- --demo` no fim ele abre com dados inventados e sem som, para mexer no visual.
@@ -80,6 +88,7 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 | `src/dados.rs` | Dados inventados da demonstração |
 | `src/telas.rs` | Tudo o que aparece na janela |
 | `src/busca.rs` | Digitação no campo de busca, com acentos |
+| `ferramentas/icone.py` | Desenha o ícone do app |
 | `src/recursos.rs` | Ícones, fontes e capas embutidos |
 
 ## Regras que o visual segue
