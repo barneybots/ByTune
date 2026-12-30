@@ -94,11 +94,14 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 ## Regras que o visual segue
 
 - Capa nunca é cortada, desfocada nem coberta. A cor dela pode tingir o vidro.
-- Nada de verde nem do layout do Spotify. A música tem link para o Spotify; o logo
-  deles, como crédito, ainda falta.
+- Nada de verde nem do layout do Spotify. A música tem link para o Spotify e o logo
+  oficial deles aparece como crédito, branco e sem mudanças, em toda tela com conteúdo de lá.
 
 ## Créditos
 
+- Músicas, capas e dados: Spotify. O nome e o logo (`assets/spotify`, do
+  [site oficial](https://developer.spotify.com/documentation/design)) são marcas do Spotify AB.
+  O ByTune não é feito nem aprovado pelo Spotify.
 - [GPUI](https://github.com/zed-industries/gpui), Apache-2.0
 - Space Grotesk, [SIL Open Font License](assets/fontes/OFL.txt)
 - Vários ícones seguem o desenho do [Lucide](https://lucide.dev), ISC

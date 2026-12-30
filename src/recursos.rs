@@ -26,7 +26,17 @@ icones!(
 
 impl AssetSource for Recursos {
     fn load(&self, caminho: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(icone(caminho).map(Cow::Borrowed))
+        // Os logos do Spotify são os arquivos oficiais, sem nenhuma mudança.
+        let bytes = match caminho {
+            "spotify/logo.svg" => {
+                Some(include_bytes!("../assets/spotify/Full_Logo_White_RGB.svg").as_slice())
+            }
+            "spotify/icone.svg" => {
+                Some(include_bytes!("../assets/spotify/Primary_Logo_White_RGB.svg").as_slice())
+            }
+            _ => icone(caminho),
+        };
+        Ok(bytes.map(Cow::Borrowed))
     }
 
     fn list(&self, _caminho: &str) -> gpui::Result<Vec<SharedString>> {

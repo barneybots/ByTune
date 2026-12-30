@@ -45,6 +45,13 @@ fn icone(nome: &str, tamanho: f32, tinta: Hsla) -> Svg {
         .text_color(tinta)
 }
 
+/// Altura do logo do Spotify. As regras deles pedem 70 px de largura no logo inteiro, 21 px no ícone,
+/// metade da altura livre em volta e nenhuma mudança de cor, nem com o mouse em cima.
+const ALTURA_LOGO: f32 = 24.;
+
+/// Abaixo disso a lateral some.
+const LARGURA_LATERAL: f32 = 780.;
+
 /// Painel de vidro: preto translúcido, fio claro na borda e um reflexo leve no topo.
 fn painel(escuro: f32) -> Div {
     div()
@@ -233,6 +240,10 @@ impl ByTune {
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     )
+                    // Sem a lateral, que tem o logo inteiro, o crédito vem para cá.
+                    .when(largura < LARGURA_LATERAL, |d| {
+                        d.children(self.credito_spotify(false).map(|logo| div().flex_none().mx(px(12.)).child(logo)))
+                    })
                     .child(
                         botao("ajustes", "ajustes", 16., branco(0.75)).mr(px(6.)).on_click(
                             cx.listener(|este, _, _, cx| {
@@ -426,6 +437,16 @@ impl ByTune {
                 .px(px(10.))
                 .pb(px(10.)),
             )
+            .children(self.credito_spotify(true).map(|logo| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .px(px(18.))
+                    .py(px(14.))
+                    .border_t_1()
+                    .border_color(branco(0.08))
+                    .child(logo)
+            }))
     }
 
     fn item_biblioteca(&self, n: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -459,6 +480,31 @@ impl ByTune {
             Some(m) => (m.titulo.clone(), m.artista.clone()),
             None => ("Nada tocando".into(), "ByTune".into()),
         }
+    }
+
+    /// Crédito obrigatório: o que aparece aqui vem do Spotify. Clicar abre a música de agora lá.
+    fn credito_spotify(&self, inteiro: bool) -> Option<AnyElement> {
+        if self.demo.is_some() {
+            return None;
+        }
+        let (arquivo, proporcao) =
+            if inteiro { ("spotify/logo.svg", 823.46 / 225.25) } else { ("spotify/icone.svg", 236.05 / 225.25) };
+        let link = self.atual.as_ref().and_then(|m| m.link());
+        let logo = div()
+            .id("spotify")
+            .flex_none()
+            .occlude()
+            .cursor_pointer()
+            .child(
+                svg()
+                    .path(arquivo)
+                    .w(px(ALTURA_LOGO * proporcao))
+                    .h(px(ALTURA_LOGO))
+                    .flex_none()
+                    .text_color(branco(1.)),
+            )
+            .on_click(move |_, _, cx| cx.open_url(link.as_deref().unwrap_or("https://open.spotify.com")));
+        Some(logo.into_any_element())
     }
 
     fn botao_texto(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
@@ -1457,7 +1503,14 @@ impl ByTune {
                                 ),
                             ),
                     )
-                    .child(div().occlude().child(self.controles(true, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().occlude().child(self.controles(true, cx)))
+                            .children(self.credito_spotify(false)),
+                    )
                     .child(div().flex().occlude().child(self.barra(Barra::Progresso, cx))),
             )
     }
@@ -1615,7 +1668,7 @@ impl Render for ByTune {
                     .min_h_0()
                     .gap(px(10.))
                     .px(px(12.))
-                    .when(largura >= 780., |d| {
+                    .when(largura >= LARGURA_LATERAL, |d| {
                         d.child(self.lateral(cx))
                     })
                     .child(
