@@ -7,10 +7,13 @@ mod conta;
 mod dados;
 mod estado;
 mod instalar;
+mod letra;
 mod musica;
 mod recursos;
 mod sistema;
 mod soloist;
+mod som;
+mod tela_letra;
 mod telas;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};

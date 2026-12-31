@@ -12,6 +12,8 @@ Projeto pessoal, sem ligação com o Spotify. Só para Windows, e precisa de con
 - Playlists, álbuns salvos, Curtidas, mais ouvidas do mês e as últimas 50.
 - Busca de músicas, artistas, álbuns e playlists, com página de artista.
 - Fila com botão "+", aleatório, repetir e modo mini.
+- Equalizador de seis faixas, com um controle só de grave e ajustes prontos.
+- Letra em tempo real; clicar numa linha leva a música até ela.
 - Teclas de mídia do teclado e cartão de mídia do Windows.
 - Ícone perto do relógio, com a opção de seguir tocando com a janela fechada.
 
@@ -62,8 +64,26 @@ O app usa a pasta `soloist` que estiver ao lado do executável ou acima dele. Se
 | `app/soloist.exe` | Baixado do Spotify. Vence em 90 dias; o app avisa antes e atualiza pelos ajustes |
 | `dados/` | Chave e conta. Não copiar, não publicar |
 | `cache/` | Músicas em cache |
-| `ajustes.json` | Vidro, tom, volume e o que fazer ao fechar |
+| `ajustes.json` | Vidro, tom, volume, equalizador e o que fazer ao fechar |
 | `soloist.log` | Registro da última execução |
+
+## Equalizador
+
+Fica no botão ao lado do volume. O efeito é do próprio Soloist, que só lê os ganhos ao abrir: por isso cada
+mudança reabre ele, e a música para por alguns segundos antes de continuar de onde estava. Com o equalizador
+ligado o volume geral cai 3 dB, uma folga do Spotify para o grave não distorcer.
+
+O Spotify não documenta esse ajuste. Se uma versão nova do Soloist deixar de aceitar, a música toca normal,
+sem o efeito.
+
+## Letra
+
+Fica no botão do microfone, no player. Vem do [LRCLIB](https://lrclib.net), que é grátis e não pede conta, e só
+é buscada com a página aberta. Ele recebe título, artista, álbum e duração da música, e mais nada. Quando a
+letra não tem os tempos, aparece parada.
+
+As regras do Spotify para desenvolvedores não permitem juntar as músicas dele com letras de outro serviço. Use
+sabendo disso: ele pode bloquear a chave ou o Client ID de quem usa.
 
 ## Biblioteca
 
@@ -92,6 +112,7 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 | Ctrl + ↑ / ↓ | Volume |
 | Ctrl + K | Ir para a busca |
 | Ctrl + M | Modo mini |
+| Ctrl + L | Letra |
 
 ## Código
 
@@ -101,6 +122,8 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 | `src/estado.rs` | Estado do app e o que cada botão faz |
 | `src/conta.rs` | Login e pedidos à API do Spotify |
 | `src/biblioteca.rs` | Playlists, álbuns, Curtidas e busca |
+| `src/som.rs` | Equalizador: escreve os ganhos nas preferências do Soloist |
+| `src/letra.rs`, `src/tela_letra.rs` | Busca a letra, acompanha a música e desenha a página |
 | `src/instalar.rs` | Baixa, confere e atualiza o Soloist |
 | `src/sistema.rs` | Teclas de mídia, ícone perto do relógio e janela única |
 | `src/musica.rs` | Traduz os dados do Soloist para a tela |
@@ -122,6 +145,7 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 - Músicas, capas e dados: Spotify. O nome e o logo (`assets/spotify`, do
   [site oficial](https://developer.spotify.com/documentation/design)) são marcas do Spotify AB.
   O ByTune não é feito nem aprovado pelo Spotify.
+- Letras: [LRCLIB](https://lrclib.net)
 - [GPUI](https://github.com/zed-industries/gpui), Apache-2.0
 - Space Grotesk, [SIL Open Font License](assets/fontes/OFL.txt)
 - Vários ícones seguem o desenho do [Lucide](https://lucide.dev), [ISC](assets/icones/LUCIDE.txt)

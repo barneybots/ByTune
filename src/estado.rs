@@ -20,10 +20,12 @@ use crate::{
     biblioteca::Biblioteca,
     capas::{self, Capas},
     dados, instalar,
+    letra::Painel,
     musica::{Musica, Origem, nome_da_qualidade},
     recursos,
     sistema::{self, Acao, Midia},
     soloist::{self, Conexao, Evento, Mensagem, NaFila, Pasta, Posicao},
+    som::{LIMITE, Som},
 };
 
 pub const PLAYLISTS_NO_INICIO: usize = 6;
@@ -32,6 +34,10 @@ const PASSO: Duration = Duration::from_millis(250);
 /// Quantas músicas da fila o app pede e mostra.
 const TAMANHO_FILA: usize = 40;
 const TAMANHO_ANTERIORES: usize = 15;
+/// Mudar o equalizador reabre o Soloist; esta espera junta vários toques numa vez só.
+const ESPERA_SOM: Duration = Duration::from_millis(900);
+/// O Soloist precisa de um instante depois de virar o aparelho escolhido para aceitar o resto.
+const ESPERA_ATIVAR: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Pagina {
@@ -45,6 +51,7 @@ pub enum Pagina {
     Artista(SharedString),
     MaisOuvidas,
     Recentes,
+    Letra,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +82,23 @@ pub enum Repetir {
 pub enum Barra {
     Progresso,
     Volume,
+    Grave,
+    /// Uma das seis faixas do equalizador, em pé.
+    Faixa(usize),
+}
+
+impl Barra {
+    fn do_som(self) -> bool {
+        matches!(self, Barra::Grave | Barra::Faixa(_))
+    }
+}
+
+/// Onde a música estava quando o Soloist foi reaberto para trocar o som.
+struct Retomar {
+    uri: SharedString,
+    segundos: f32,
+    tocando: bool,
+    quando: Instant,
 }
 
 /// O que fica salvo entre uma abertura e outra.
@@ -86,11 +110,12 @@ pub struct Ajustes {
     pub volume: f32,
     /// Fechar a janela deixa a música tocando, com o ícone perto do relógio.
     pub bandeja: bool,
+    pub som: Som,
 }
 
 impl Default for Ajustes {
     fn default() -> Self {
-        Self { vidro: Vidro::Desfocado, escuro: 0.5, volume: 0.4, bandeja: false }
+        Self { vidro: Vidro::Desfocado, escuro: 0.5, volume: 0.4, bandeja: false, som: Som::default() }
     }
 }
 
@@ -102,6 +127,7 @@ impl Ajustes {
             .unwrap_or_default();
         lidos.volume = lidos.volume.clamp(0., 1.);
         lidos.escuro = lidos.escuro.clamp(0., 1.);
+        lidos.som = lidos.som.dentro_do_limite();
         lidos
     }
 }
@@ -138,6 +164,15 @@ pub struct ByTune {
     pub ver_anteriores: bool,
     pub aviso: Option<SharedString>,
     pub ver_ajustes: bool,
+    pub ver_som: bool,
+    pub painel: Painel,
+    pub som: Som,
+    /// O som com que o Soloist foi aberto.
+    som_aberto: Som,
+    /// O Soloist está reabrindo só para trocar o som; a tela segue mostrando a música.
+    pub trocando_som: bool,
+    retomar: Option<Retomar>,
+    espera_som: Option<Task<()>>,
     pub ver_albuns: bool,
     pub mini: bool,
     pub vidro: Vidro,
@@ -151,6 +186,8 @@ pub struct ByTune {
     pub foco: FocusHandle,
     pub area_progresso: Rc<Cell<Bounds<Pixels>>>,
     pub area_volume: Rc<Cell<Bounds<Pixels>>>,
+    pub area_grave: Rc<Cell<Bounds<Pixels>>>,
+    pub areas_faixas: [Rc<Cell<Bounds<Pixels>>>; 6],
     pub arrasto: Option<Barra>,
     pub lista: UniformListScrollHandle,
     pub lista_menu: UniformListScrollHandle,
@@ -216,6 +253,13 @@ impl ByTune {
             ver_anteriores: false,
             aviso: None,
             ver_ajustes: false,
+            ver_som: false,
+            painel: Painel::default(),
+            som: ajustes.som,
+            som_aberto: ajustes.som,
+            trocando_som: false,
+            retomar: None,
+            espera_som: None,
             ver_albuns: false,
             mini: false,
             vidro: ajustes.vidro,
@@ -228,6 +272,8 @@ impl ByTune {
             foco,
             area_progresso: Rc::default(),
             area_volume: Rc::default(),
+            area_grave: Rc::default(),
+            areas_faixas: Default::default(),
             arrasto: None,
             lista: UniformListScrollHandle::new(),
             lista_menu: UniformListScrollHandle::new(),
@@ -309,6 +355,7 @@ impl ByTune {
                 }
                 self.escondida = false;
                 self.atualizar_capas(cx);
+                self.conferir_letra(cx);
                 cx.notify();
             }
             Acao::Sair => {
@@ -323,6 +370,7 @@ impl ByTune {
         let Some(janela) = self.janela else { return };
         self.escondida = true;
         self.ver_ajustes = false;
+        self.ver_som = false;
         sistema::esconder(janela);
         self.atualizar_capas(cx);
     }
@@ -346,7 +394,13 @@ impl ByTune {
 
     pub fn salvar_ajustes(&self) {
         let Some(pasta) = &self.pasta else { return };
-        let ajustes = Ajustes { vidro: self.vidro, escuro: self.escuro, volume: self.volume, bandeja: self.bandeja };
+        let ajustes = Ajustes {
+            vidro: self.vidro,
+            escuro: self.escuro,
+            volume: self.volume,
+            bandeja: self.bandeja,
+            som: self.som,
+        };
         if let Some(pai) = pasta.ajustes().parent() {
             let _ = std::fs::create_dir_all(pai);
         }
@@ -382,9 +436,10 @@ impl ByTune {
         self.pedi_fila = false;
         self.conexao = Conexao::Ligando;
         let volume = (self.volume * 100.).round() as u8;
+        self.som_aberto = self.som;
         let motor = cx
             .background_executor()
-            .spawn(soloist::manter(pasta, volume, comandos, envia_evento));
+            .spawn(soloist::manter(pasta, volume, self.som, comandos, envia_evento));
         self.ligacao = Some(cx.spawn(async move |este, cx| {
             let _motor = motor;
             while let Some(evento) = eventos.next().await {
@@ -394,6 +449,86 @@ impl ByTune {
             }
         }));
         cx.notify();
+    }
+
+    /// Mudou o equalizador: salva já e reabre o Soloist quando os toques pararem.
+    pub fn mudar_som(&mut self, som: Som, cx: &mut Context<Self>) {
+        self.som = som;
+        self.agendar_som(cx);
+    }
+
+    fn agendar_som(&mut self, cx: &mut Context<Self>) {
+        self.salvar_ajustes();
+        cx.notify();
+        if self.demo.is_some() {
+            return;
+        }
+        self.espera_som = Some(cx.spawn(async move |este, cx| {
+            cx.background_executor().timer(ESPERA_SOM).await;
+            let _ = este.update(cx, |este, cx| este.aplicar_som(cx));
+        }));
+    }
+
+    fn aplicar_som(&mut self, cx: &mut Context<Self>) {
+        // Soltar a barra agenda de novo.
+        if self.som.soa_como(&self.som_aberto) || self.arrasto.is_some_and(Barra::do_som) {
+            return;
+        }
+        match self.conexao {
+            Conexao::Pronto => {}
+            Conexao::Ligando => return self.agendar_som(cx),
+            // Sem o Soloist aberto, vale quando ele abrir.
+            _ => return,
+        }
+        self.retomar = self.atual.as_ref().filter(|_| self.ativo).map(|m| Retomar {
+            uri: m.uri.clone(),
+            segundos: self.segundos,
+            tocando: self.tocando,
+            quando: Instant::now(),
+        });
+        self.trocando_som = true;
+        self.conexao = Conexao::Ligando;
+        self.mudar_tocando(false, cx);
+        // Fechar o canal encerra o Soloist. O novo só abre depois que o antigo saiu de vez, senão o
+        // app encontraria a porta do antigo e continuaria nele.
+        self.comandos = None;
+        let antiga = self.ligacao.take();
+        self.ligacao = Some(cx.spawn(async move |este, cx| {
+            if let Some(antiga) = antiga {
+                antiga.await;
+            }
+            let _ = este.update(cx, |este, cx| este.ligar(cx));
+        }));
+    }
+
+    /// Depois de reaberto, o Soloist lembra da música e da fila, mas espera parado.
+    fn retomar_musica(&mut self, cx: &mut Context<Self>) {
+        if self.conexao != Conexao::Pronto || self.atual.is_none() {
+            return;
+        }
+        let Some(antes) = self.retomar.take() else { return };
+        // Se demorou demais, a música voltando sozinha seria um susto.
+        if antes.quando.elapsed() > Duration::from_secs(30) {
+            self.trocando_som = false;
+            return;
+        }
+        self.ativar();
+        cx.spawn(async move |este, cx| {
+            cx.background_executor().timer(ESPERA_ATIVAR).await;
+            let _ = este.update(cx, |este, cx| {
+                if este.atual.as_ref().is_some_and(|m| m.uri == antes.uri) {
+                    let ms = (antes.segundos * 1000.) as u64;
+                    este.enviar(json!({ "command": "seek", "position_ms": ms }));
+                    este.marcar(antes.segundos);
+                }
+                if antes.tocando {
+                    este.enviar(json!({ "command": "play" }));
+                }
+                este.trocando_som = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn ver_validade(&mut self, cx: &mut Context<Self>) {
@@ -520,6 +655,10 @@ impl ByTune {
                 }
                 let ficou_pronto = conexao == Conexao::Pronto && self.conexao != Conexao::Pronto;
                 self.conexao = conexao;
+                let voltando = self.conexao == Conexao::Pronto && self.retomar.is_some();
+                if self.conexao != Conexao::Ligando && !voltando {
+                    self.trocando_som = false;
+                }
                 if ficou_pronto {
                     self.enviar(json!({ "command": "get_state" }));
                     self.pedir_fila();
@@ -531,6 +670,7 @@ impl ByTune {
             self.conferir_atual(cx);
         }
         self.atualizar_capas(cx);
+        self.conferir_letra(cx);
         self.contar_ao_windows();
         if !self.escondida {
             cx.notify();
@@ -551,6 +691,7 @@ impl ByTune {
                 self.receber_volume(e.volume);
                 self.receber_posicao(e.position);
                 self.receber_status(&e.status, cx);
+                self.retomar_musica(cx);
             }
             Mensagem::TrackChanged { item } => {
                 self.trocar_musica(Musica::do_soloist(item));
@@ -734,6 +875,11 @@ impl ByTune {
 
     // ---- Leitura ----
 
+    /// A música aparece com o som pronto e também na pausa curta de trocar o equalizador.
+    pub fn mostra_musica(&self) -> bool {
+        self.conexao == Conexao::Pronto || (self.trocando_som && self.conexao == Conexao::Ligando)
+    }
+
     pub fn duracao(&self) -> f32 {
         self.atual.as_ref().map_or(0., |m| m.segundos)
     }
@@ -776,6 +922,7 @@ impl ByTune {
         self.abriu_pagina();
         self.garantir_lista(cx);
         self.atualizar_capas(cx);
+        self.conferir_letra(cx);
         cx.notify();
     }
 
@@ -809,11 +956,16 @@ impl ByTune {
             self.relogio = None;
         } else if self.relogio.is_none() {
             self.relogio = Some(cx.spawn(async move |este, cx| {
+                let mut passo = PASSO;
                 loop {
-                    cx.background_executor().timer(PASSO).await;
-                    if este.update(cx, |este, cx| este.avancar(cx)).is_err() {
-                        break;
-                    }
+                    cx.background_executor().timer(passo).await;
+                    let andou = este.update(cx, |este, cx| {
+                        este.avancar(cx);
+                        este.falta_para_a_linha()
+                    });
+                    let Ok(falta) = andou else { break };
+                    // Com a letra aberta, acorda bem na hora da próxima linha.
+                    passo = falta.map_or(PASSO, |f| f.clamp(Duration::from_millis(15), PASSO));
                 }
             }));
         }
@@ -832,6 +984,7 @@ impl ByTune {
         if self.escondida {
             return;
         }
+        self.conferir_letra(cx);
         cx.notify();
     }
 
@@ -891,13 +1044,19 @@ impl ByTune {
         let area = match barra {
             Barra::Progresso => self.area_progresso.get(),
             Barra::Volume => self.area_volume.get(),
+            Barra::Grave => self.area_grave.get(),
+            Barra::Faixa(n) => self.areas_faixas[n].get(),
         };
         if area.size.width <= px(0.) || (barra == Barra::Progresso && self.atual.is_none()) {
             return;
         }
         let parte = ((ponto.x - area.origin.x) / area.size.width).clamp(0., 1.);
+        // As faixas ficam em pé: em cima é mais.
+        let altura = 1. - ((ponto.y - area.origin.y) / area.size.height.max(px(1.))).clamp(0., 1.);
         self.arrasto = Some(barra);
         match barra {
+            Barra::Grave => self.som.por_grave(parte * LIMITE),
+            Barra::Faixa(n) => self.som.por_faixa(n, (altura * 2. - 1.) * LIMITE),
             Barra::Progresso => self.segundos = parte * self.duracao(),
             Barra::Volume => {
                 self.volume = parte;
@@ -911,14 +1070,20 @@ impl ByTune {
         cx.notify();
     }
 
+    pub fn ir_para_segundo(&mut self, segundos: f32, cx: &mut Context<Self>) {
+        self.marcar(segundos);
+        self.enviar(json!({ "command": "seek", "position_ms": (segundos * 1000.) as u64 }));
+        self.conferir_letra(cx);
+        cx.notify();
+    }
+
     pub fn soltar_barra(&mut self, cx: &mut Context<Self>) {
         match self.arrasto.take() {
             Some(Barra::Progresso) => {
-                self.marcar(self.segundos);
-                let ms = (self.segundos * 1000.) as u64;
-                self.enviar(json!({ "command": "seek", "position_ms": ms }));
+                self.ir_para_segundo(self.segundos, cx);
             }
             Some(Barra::Volume) => self.enviar_volume(),
+            Some(Barra::Grave | Barra::Faixa(_)) => self.agendar_som(cx),
             None => return,
         }
         cx.notify();
@@ -955,12 +1120,14 @@ impl ByTune {
     pub fn alternar_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mini = !self.mini;
         self.ver_ajustes = false;
+        self.ver_som = false;
         if self.mini {
             self.tamanho_normal = window.viewport_size();
             window.resize(size(px(380.), px(132.)));
         } else {
             window.resize(self.tamanho_normal);
         }
+        self.conferir_letra(cx);
         cx.notify();
     }
 

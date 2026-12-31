@@ -21,12 +21,13 @@ use crate::{
     instalar::{PAGINA_DA_CHAVE, PAGINA_DO_SOLOIST},
     musica::Musica,
     soloist::Conexao,
+    som::{FAIXAS, LIMITE, PRONTOS, Som},
 };
 
-const TITULO: &str = "Space Grotesk";
+pub const TITULO: &str = "Space Grotesk";
 const TEXTO: &str = "Segoe UI Variable Text";
 
-fn branco(alfa: f32) -> Hsla {
+pub fn branco(alfa: f32) -> Hsla {
     hsla(0., 0., 1., alfa)
 }
 
@@ -130,7 +131,7 @@ fn pilula(id: &'static str, rotulo: &'static str, acesa: bool) -> Stateful<Div> 
         .child(rotulo)
 }
 
-fn titulo(texto: impl Into<SharedString>, tamanho: f32) -> Div {
+pub fn titulo(texto: impl Into<SharedString>, tamanho: f32) -> Div {
     div()
         .font_family(TITULO)
         .font_weight(FontWeight::SEMIBOLD)
@@ -268,6 +269,7 @@ impl ByTune {
                         botao("ajustes", "ajustes", 16., branco(0.75)).mr(px(6.)).on_click(
                             cx.listener(|este, _, _, cx| {
                                 este.ver_ajustes = !este.ver_ajustes;
+                                este.ver_som = false;
                                 cx.notify();
                             }),
                         ),
@@ -626,6 +628,7 @@ impl ByTune {
             (Conexao::ChaveRecusada, _) => self
                 .recado("O Spotify recusou a chave", "Gere outra na página do Soloist e cole aqui.".into(), Some(passos(true).into_any_element()))
                 .into_any_element(),
+            (Conexao::Ligando, Some(m)) if self.mostra_musica() => self.tocando_agora(m, cx).into_any_element(),
             (Conexao::Ligando, _) => {
                 self.recado("Ligando o som…", "Leva alguns segundos.".into(), None).into_any_element()
             }
@@ -678,6 +681,9 @@ impl ByTune {
     }
 
     fn situacao(&self) -> &'static str {
+        if self.trocando_som {
+            return "Trocando o som…";
+        }
         match (self.ativo, self.tocando) {
             (false, true) => "Tocando em outro aparelho",
             (false, false) => "De onde você parou",
@@ -773,6 +779,7 @@ impl ByTune {
     fn conteudo(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.pagina {
             Pagina::Agora => self.agora(cx),
+            Pagina::Letra => self.pagina_letra(cx),
             Pagina::Inicio => self.inicio(cx).into_any_element(),
             _ => self.pagina_lista(cx).into_any_element(),
         }
@@ -853,7 +860,7 @@ impl ByTune {
                 linear_color_stop(tinta.opacity(0.), 1.),
             ),
         );
-        let (Conexao::Pronto, Some(m)) = (&self.conexao, &self.atual) else {
+        let Some(m) = self.atual.as_ref().filter(|_| self.mostra_musica()) else {
             return caixa.min_h(px(200.)).child(self.agora(cx));
         };
         let detalhe: SharedString = if m.album.is_empty() {
@@ -1539,6 +1546,7 @@ impl ByTune {
                 if self.mudo { 0. } else { self.volume },
                 self.area_volume.clone(),
             ),
+            Barra::Grave | Barra::Faixa(_) => ("grave", self.som.grave() / LIMITE, self.area_grave.clone()),
         };
         let parte = parte.clamp(0., 1.);
         let grupo = id;
@@ -1577,6 +1585,7 @@ impl ByTune {
                             .bg(match qual {
                                 Barra::Progresso => self.destaque(),
                                 Barra::Volume => branco(0.85),
+                                Barra::Grave | Barra::Faixa(_) => branco(if self.som.ligado { 0.85 } else { 0.4 }),
                             }),
                     ),
             )
@@ -1588,7 +1597,7 @@ impl ByTune {
                     .size(px(12.))
                     .rounded_full()
                     .bg(branco(1.))
-                    .when(self.arrasto != Some(qual), |d| d.opacity(0.))
+                    .when(self.arrasto != Some(qual) && qual != Barra::Grave, |d| d.opacity(0.))
                     .group_hover(grupo, |s| s.opacity(1.)),
             )
     }
@@ -1713,6 +1722,20 @@ impl ByTune {
                             ),
                         )
                     })
+                    .child({
+                        let aberta = self.pagina == Pagina::Letra;
+                        chave("c-letra", "letra", 17., self.tinta_ativa(aberta), aberta)
+                            .on_click(cx.listener(|este, _, _, cx| este.alternar_letra(cx)))
+                    })
+                    .child(
+                        chave("c-som", "equalizador", 17., self.tinta_ativa(self.som.age()), self.som.age()).on_click(
+                            cx.listener(|este, _, _, cx| {
+                                este.ver_som = !este.ver_som;
+                                este.ver_ajustes = false;
+                                cx.notify();
+                            }),
+                        ),
+                    )
                     .child(
                         botao(
                             "c-mudo",
@@ -1737,6 +1760,15 @@ impl ByTune {
                             })),
                     ),
             )
+    }
+
+    fn arrastar(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(barra) = self.arrasto else { return };
+        if e.pressed_button == Some(MouseButton::Left) {
+            self.mover_barra(barra, e.position, cx);
+        } else {
+            self.soltar_barra(cx);
+        }
     }
 
     fn modo_mini(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1782,6 +1814,133 @@ impl ByTune {
                     )
                     .child(div().flex().occlude().child(self.barra(Barra::Progresso, cx))),
             )
+    }
+
+    /// Uma faixa do equalizador, em pé, com o zero no meio.
+    fn faixa(&self, n: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let ganho = self.som.ganhos[n];
+        let area = self.areas_faixas[n].clone();
+        let tinta = branco(if self.som.ligado { 0.85 } else { 0.4 });
+        let altura = (ganho / LIMITE + 1.) / 2.;
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .gap(px(5.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(branco(if ganho == 0. { 0.42 } else { 0.85 }))
+                    .child(em_db(ganho)),
+            )
+            .child(
+                div()
+                    .id(("faixa", n))
+                    .relative()
+                    .flex()
+                    .justify_center()
+                    .w_full()
+                    .h(px(104.))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |este, e: &MouseDownEvent, _, cx| {
+                            este.mover_barra(Barra::Faixa(n), e.position, cx)
+                        }),
+                    )
+                    .child(canvas(move |b, _, _| area.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .child(div().w(px(4.)).h_full().rounded_full().bg(branco(0.14)))
+                    .child(
+                        div()
+                            .absolute()
+                            .w(px(4.))
+                            .rounded_full()
+                            .bg(tinta)
+                            .bottom(gpui::relative(altura.min(0.5)))
+                            .h(gpui::relative((altura - 0.5).abs())),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(gpui::relative(altura))
+                            .mb(px(-6.))
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(if self.som.ligado { branco(1.) } else { cor(0x8a8792) }),
+                    ),
+            )
+            .child(div().text_size(px(11.)).text_color(branco(0.55)).child(FAIXAS[n].1))
+    }
+
+    fn equalizador(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ligado = self.som.ligado;
+        let recado = if self.trocando_som {
+            "Trocando o som…"
+        } else {
+            "A cada mudança, a música para por alguns segundos e continua de onde estava."
+        };
+        div()
+            .id("caixa-som")
+            .absolute()
+            .bottom(px(108.))
+            .right(px(14.))
+            .w(px(380.))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .rounded(px(18.))
+            .border_1()
+            .border_color(branco(0.12))
+            .bg(preto(1.))
+            .shadow(vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.5),
+                offset: point(px(0.), px(18.)),
+                blur_radius: px(48.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            // Clicar aqui dentro não pode contar como clique fora, que fecha a caixa.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div().flex().items_center().justify_between().child(titulo("Equalizador", 16.)).child(
+                    pilula("q-ligar", if ligado { "Ligado" } else { "Desligado" }, ligado).on_click(cx.listener(
+                        |este, _, _, cx| {
+                            let som = Som { ligado: !este.som.ligado, ..este.som };
+                            este.mudar_som(som, cx);
+                        },
+                    )),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_none().text_size(px(13.)).child("Grave"))
+                    .child(self.barra(Barra::Grave, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .justify_end()
+                            .w(px(44.))
+                            .text_size(px(12.))
+                            .text_color(branco(0.62))
+                            .child(format!("{} dB", em_db(self.som.grave()))),
+                    ),
+            )
+            .child(div().flex().flex_wrap().gap(px(6.)).children(PRONTOS.map(|(id, nome, ganhos)| {
+                pilula(id, nome, ligado && self.som.ganhos == ganhos)
+                    .on_click(cx.listener(move |este, _, _, cx| este.mudar_som(Som { ligado: true, ganhos }, cx)))
+            })))
+            .child(div().h(px(1.)).bg(branco(0.08)))
+            .child(div().flex().children((0..FAIXAS.len()).map(|n| self.faixa(n, cx).into_any_element()).collect::<Vec<_>>()))
+            .when(self.demo.is_none(), |d| {
+                // Altura de duas linhas sempre, para a caixa não pular quando o recado muda.
+                d.child(div().h(px(32.)).text_size(px(12.)).line_height(px(16.)).text_color(branco(0.55)).child(recado))
+            })
     }
 
     fn ajustes(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1933,14 +2092,7 @@ impl Render for ByTune {
                 MouseButton::Left,
                 cx.listener(|este, _, window, cx| window.focus(&este.foco, cx)),
             )
-            .on_mouse_move(cx.listener(|este, e: &MouseMoveEvent, _, cx| {
-                let Some(barra) = este.arrasto else { return };
-                if e.pressed_button == Some(MouseButton::Left) {
-                    este.mover_barra(barra, e.position, cx);
-                } else {
-                    este.soltar_barra(cx);
-                }
-            }))
+            .on_mouse_move(cx.listener(|este, e: &MouseMoveEvent, _, cx| este.arrastar(e, cx)))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|este, _, _, cx| este.soltar_barra(cx)),
@@ -1961,6 +2113,7 @@ impl Render for ByTune {
                         este.ir(Pagina::Busca, cx);
                     }
                     "m" if ctrl => este.alternar_mini(window, cx),
+                    "l" if ctrl => este.alternar_letra(cx),
                     _ => {}
                 }
             }));
@@ -2020,11 +2173,32 @@ impl Render for ByTune {
                 )
                 .child(self.ajustes(cx))
             })
+            .when(self.ver_som, |d| {
+                // A caixa fica dentro da camada: assim arrastar uma barra funciona até fora dela.
+                d.child(
+                    div()
+                        .id("fora-som")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_move(cx.listener(|este, e: &MouseMoveEvent, _, cx| este.arrastar(e, cx)))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|este, _, _, cx| este.soltar_barra(cx)))
+                        .on_click(cx.listener(|este, _, _, cx| {
+                            este.ver_som = false;
+                            cx.notify();
+                        }))
+                        .child(self.equalizador(cx)),
+                )
+            })
     }
 }
 
+fn em_db(ganho: f32) -> String {
+    if ganho == 0. { "0".into() } else { format!("{ganho:+.0}") }
+}
+
 /// A forma dos botões de texto. O efeito do mouse fica com quem chama, porque só pode ser definido uma vez.
-fn botao_base(id: &'static str, texto: &'static str) -> Stateful<Div> {
+pub fn botao_base(id: &'static str, texto: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .px(px(15.))

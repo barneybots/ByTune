@@ -7,6 +7,9 @@ use crate::{
     soloist::Entidade,
 };
 
+/// Enquanto o Soloist não manda o nome.
+pub const SEM_NOME: &str = "Sem nome ainda";
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Musica {
     pub uri: SharedString,
@@ -44,7 +47,7 @@ impl Musica {
             .first()
             .filter(|c| c.entity.uri.starts_with("spotify:artist:"))
             .map(|c| (c.entity.uri.clone().into(), c.entity.decorations.identity.name.clone().into()));
-        let titulo = if d.identity.name.is_empty() { "Sem nome ainda".into() } else { d.identity.name.clone() };
+        let titulo = if d.identity.name.is_empty() { SEM_NOME.into() } else { d.identity.name.clone() };
         Some(Self {
             titulo: titulo.into(),
             artista: artistas.join(", ").into(),

@@ -24,6 +24,8 @@ use windows::Win32::{
     },
 };
 
+use crate::som::Som;
+
 pub const SEM_JANELA: u32 = 0x0800_0000;
 const CODIGO_VENCIDO: i32 = 10;
 const ESPERA_PORTA: Duration = Duration::from_secs(15);
@@ -232,8 +234,12 @@ struct Processo {
 unsafe impl Send for Processo {}
 
 impl Processo {
-    fn abrir(pasta: &Pasta, volume: u8) -> Result<Self> {
+    fn abrir(pasta: &Pasta, volume: u8, som: Som) -> Result<Self> {
         let dados = pasta.dados();
+        // Sem o equalizador ainda há música, então um erro aqui não impede de abrir.
+        if let Err(erro) = som.gravar(&dados) {
+            eprintln!("não gravei o equalizador: {erro}");
+        }
         // Sobras de uma execução que foi encerrada à força apontariam para uma porta morta.
         let _ = fs::remove_file(dados.join("ws.port"));
         let _ = fs::remove_file(dados.join("ws.addr"));
@@ -294,6 +300,7 @@ impl Drop for Processo {
 pub async fn manter(
     pasta: Pasta,
     volume: u8,
+    som: Som,
     mut comandos: mpsc::UnboundedReceiver<String>,
     eventos: mpsc::UnboundedSender<Evento>,
 ) {
@@ -301,7 +308,7 @@ pub async fn manter(
     loop {
         let _ = eventos.unbounded_send(Evento::Conexao(Conexao::Ligando));
         let inicio = Instant::now();
-        let erro = match sessao(&pasta, volume, &mut comandos, &eventos).await {
+        let erro = match sessao(&pasta, volume, som, &mut comandos, &eventos).await {
             Ok(()) => return,
             Err(erro) => erro,
         };
@@ -348,14 +355,14 @@ async fn conectar(porta: u16) -> Result<Canal> {
     }
 }
 
-async fn abrir(pasta: &Pasta, volume: u8) -> Result<(Option<Processo>, Canal)> {
+async fn abrir(pasta: &Pasta, volume: u8, som: Som) -> Result<(Option<Processo>, Canal)> {
     // Já existe um Soloist nosso rodando (outra janela do ByTune, por exemplo): usa ele.
     if let Some(porta) = pasta.porta()
         && let Ok(canal) = conectar(porta).await
     {
         return Ok((None, canal));
     }
-    let mut processo = Processo::abrir(pasta, volume)?;
+    let mut processo = Processo::abrir(pasta, volume, som)?;
     let inicio = Instant::now();
     loop {
         if let Some(codigo) = processo.saiu() {
@@ -395,10 +402,11 @@ fn recusa() -> anyhow::Error {
 async fn sessao(
     pasta: &Pasta,
     volume: u8,
+    som: Som,
     comandos: &mut mpsc::UnboundedReceiver<String>,
     eventos: &mpsc::UnboundedSender<Evento>,
 ) -> Result<()> {
-    let (mut processo, canal) = abrir(pasta, volume).await?;
+    let (mut processo, canal) = abrir(pasta, volume, som).await?;
     let (mut envio, chegada) = canal.split();
     let mut chegada = chegada.fuse();
     let mut limite_login = FutureExt::fuse(Timer::after(ESPERA_LOGIN));
