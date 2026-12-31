@@ -52,8 +52,9 @@ VIAddVersionKey "LegalCopyright" ""
 Section
   !insertmacro FecharApp
   SetOutPath "$INSTDIR"
-  File "..\target\release\bytune.exe"
-  File /oname=licenca-da-fonte.txt "..\assets\fontes\OFL.txt"
+  File "..\target\instalador\release\bytune.exe"
+  File "..\target\licencas.txt"
+  Delete "$INSTDIR\licenca-da-fonte.txt" ; nome usado pela primeira 0.2.0
   WriteUninstaller "$INSTDIR\desinstalar.exe"
   CreateShortcut "$SMPROGRAMS\ByTune.lnk" "$INSTDIR\bytune.exe" "" "$INSTDIR\bytune.exe" 0
   WriteRegStr HKCU "${CHAVE}" "DisplayName" "ByTune"
@@ -69,7 +70,7 @@ SectionEnd
 Section "Uninstall"
   !insertmacro FecharApp
   Delete "$INSTDIR\bytune.exe"
-  Delete "$INSTDIR\licenca-da-fonte.txt"
+  Delete "$INSTDIR\licencas.txt"
   Delete "$INSTDIR\desinstalar.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\ByTune.lnk"

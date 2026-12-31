@@ -17,7 +17,19 @@ Projeto pessoal, sem ligação com o Spotify. Só para Windows, e precisa de con
 
 O som vem do Soloist, o player oficial do Spotify sem janela; os dados vêm da API do Spotify.
 
-## Rodar
+## Instalar
+
+1. Baixe o instalador em [Releases](https://github.com/barneybots/ByTune/releases/latest) e abra. Ele não
+   tem assinatura digital, então o Windows pode avisar: "Mais informações", "Executar assim mesmo".
+2. No ByTune, clique em "Baixar do Spotify" para pegar o Soloist.
+3. Gere a sua chave do Soloist pelo botão, copie e clique em "Colar a chave".
+4. No Spotify do PC ou do celular, toque uma música e escolha "ByTune" na lista de aparelhos.
+5. Para ver playlists, Curtidas e busca, siga a parte [Biblioteca](#biblioteca).
+
+Precisa de Spotify Premium e foi testado no Windows 11 de 64 bits. A chave e o Client ID são de cada pessoa: não
+use os de outra nem passe os seus.
+
+## Compilar
 
 ```powershell
 cargo run --release
@@ -26,7 +38,7 @@ cargo run --release
 Na primeira vez o ByTune baixa o Soloist direto do Spotify, confere a assinatura digital e pede a sua
 chave. Com `-- --demo` no fim ele abre com dados inventados e sem som, para mexer no visual.
 
-Para gerar o instalador (precisa do [NSIS](https://nsis.sourceforge.io) 3):
+Para gerar o instalador (precisa do [NSIS](https://nsis.sourceforge.io) 3 e de Python):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File ferramentas\instalador.ps1
@@ -95,7 +107,7 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 | `src/dados.rs` | Dados inventados da demonstração |
 | `src/telas.rs` | Tudo o que aparece na janela |
 | `src/busca.rs` | Digitação no campo de busca, com acentos |
-| `ferramentas/` | Ícone, atalho e instalador |
+| `ferramentas/` | Ícone, atalho, licenças e instalador |
 | `src/recursos.rs` | Ícones, fontes e capas embutidos |
 
 ## Regras que o visual segue
@@ -111,11 +123,12 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
   O ByTune não é feito nem aprovado pelo Spotify.
 - [GPUI](https://github.com/zed-industries/gpui), Apache-2.0
 - Space Grotesk, [SIL Open Font License](assets/fontes/OFL.txt)
-- Vários ícones seguem o desenho do [Lucide](https://lucide.dev), ISC
+- Vários ícones seguem o desenho do [Lucide](https://lucide.dev), [ISC](assets/icones/LUCIDE.txt)
 
 ## Licença
 
 O código do ByTune é livre, na [licença MIT](LICENSE): pode usar, mudar e distribuir, mantendo o crédito.
 
 A MIT não cobre o que é de outros: o nome e o logo do Spotify, o Soloist, a fonte Space Grotesk e os
-ícones do Lucide seguem as regras dos donos, citadas acima.
+ícones do Lucide seguem as regras dos donos, citadas acima. O instalador traz as licenças de todas as
+bibliotecas usadas em `licencas.txt`.
