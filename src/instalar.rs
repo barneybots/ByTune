@@ -184,9 +184,18 @@ fn quando_foi_feito(texto: &str) -> Option<u64> {
     texto.split("build ").nth(1)?.split_whitespace().next()?.parse().ok()
 }
 
-/// A chave do Soloist é longa. Client ID e Client secret têm 32 letras, e são o engano comum.
-pub fn chave_valida(texto: &str) -> bool {
-    (40..=512).contains(&texto.len()) && texto.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b))
+/// Diz por que o texto copiado não pode ser a chave, ou `None` se puder. A chave costuma ser "spak_"
+/// e mais 32 letras, mas quem decide se ela vale é o Spotify; aqui só saem os enganos claros.
+pub fn problema_da_chave(texto: &str) -> Option<&'static str> {
+    if texto.is_empty() {
+        return Some("Não há texto copiado. Copie a chave na página do Spotify e clique aqui de novo.");
+    }
+    if texto.len() == 32 && texto.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some("Isso parece o Client ID ou o Client secret. A chave do Soloist fica em outra página: a do passo 2.");
+    }
+    let letras = texto.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b));
+    (!letras || !(20..=512).contains(&texto.len()))
+        .then_some("O que está copiado não é a chave do Soloist. Gere a chave na página do Spotify e copie.")
 }
 
 /// Entrega a chave ao próprio Soloist, que é quem guarda. Vai pela entrada, nunca como argumento,
@@ -223,9 +232,16 @@ mod testes {
 
     #[test]
     fn chave_nao_se_confunde_com_client_id() {
-        assert!(!chave_valida(&"a1".repeat(16)));
-        assert!(chave_valida(&"a1".repeat(32)));
-        assert!(!chave_valida("duas palavras que não são uma chave de verdade mesmo"));
+        assert!(problema_da_chave(&"a1".repeat(16)).is_some_and(|m| m.contains("Client ID")));
+        assert!(problema_da_chave("").is_some());
+        assert!(problema_da_chave("duas palavras que não são uma chave de verdade mesmo").is_some());
+        assert!(problema_da_chave("https://developer.spotify.com/dashboard/soloist").is_some());
+    }
+
+    #[test]
+    fn aceita_os_formatos_de_chave() {
+        assert_eq!(problema_da_chave(&format!("spak_{}", "aB3x".repeat(8))), None);
+        assert_eq!(problema_da_chave(&"a1".repeat(32)), None);
     }
 
     #[test]
@@ -263,7 +279,7 @@ mod testes {
             baixar(&pasta, |_| {}).unwrap();
         }
         let dias = dias_restantes(&pasta).unwrap();
-        guardar_chave(&pasta, &"a1".repeat(32)).unwrap();
+        guardar_chave(&pasta, &format!("spak_{}", "aB3x".repeat(8))).unwrap();
         assert!(pasta.tem_chave());
         fs::remove_dir_all(&raiz).unwrap();
         assert!((1..=90).contains(&dias), "{dias}");

@@ -160,6 +160,8 @@ pub struct ByTune {
     pub capas: Capas,
     /// Quanto já baixou do Soloist, de 0 a 100.
     pub baixando: Option<u8>,
+    /// Mostra os passos da chave mesmo com uma já guardada.
+    pub trocando_chave: bool,
     /// Dias até o Soloist vencer.
     pub dias: Option<i64>,
     pasta: Option<Pasta>,
@@ -234,6 +236,7 @@ impl ByTune {
             miniaturas_demo: if demo { recursos::miniaturas() } else { Vec::new() },
             capas: Capas::default(),
             baixando: None,
+            trocando_chave: false,
             dias: None,
             pasta,
             midia: None,
@@ -445,7 +448,11 @@ impl ByTune {
                         este.comandos = None;
                         este.ligacao = None;
                         este.ligar(cx);
-                        este.avisar("Soloist atualizado.", cx);
+                        let falta_chave = este.conexao == Conexao::SemChave;
+                        este.avisar(
+                            if falta_chave { "Soloist baixado. Agora falta a chave." } else { "Soloist atualizado." },
+                            cx,
+                        );
                     }
                     Err(erro) => este.avisar(format!("Não atualizei o Soloist: {erro}."), cx),
                 }
@@ -459,21 +466,34 @@ impl ByTune {
     /// Guarda a chave copiada e a tira da área de transferência.
     pub fn colar_chave(&mut self, cx: &mut Context<Self>) {
         let Some(pasta) = self.pasta.clone() else { return };
-        let copiado = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-        let chave = copiado.trim().to_owned();
-        if !instalar::chave_valida(&chave) {
-            self.avisar("O que está copiado não é a chave do Soloist. Gere a chave na página do Spotify e copie.", cx);
+        if !pasta.programa().is_file() {
+            self.avisar("Baixe o Soloist primeiro, no passo 1.", cx);
             return;
         }
+        let copiado = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let chave = copiado.trim().to_owned();
+        if let Some(problema) = instalar::problema_da_chave(&chave) {
+            self.avisar(problema, cx);
+            return;
+        }
+        // O Soloist só lê a chave ao abrir, então o que estiver aberto fecha antes.
+        self.comandos = None;
+        self.ligacao = None;
+        self.trocando_chave = false;
+        self.conexao = Conexao::Ligando;
+        cx.notify();
         let trabalho = cx.background_executor().spawn(async move { instalar::guardar_chave(&pasta, &chave) });
         cx.spawn(async move |este, cx| {
             let resultado = trabalho.await;
-            let _ = este.update(cx, |este, cx| match resultado {
-                Ok(()) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                    este.ligar(cx);
+            let _ = este.update(cx, |este, cx| {
+                match resultado {
+                    Ok(()) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                        este.avisar("Chave guardada.", cx);
+                    }
+                    Err(erro) => este.avisar(format!("Não guardei a chave: {erro}."), cx),
                 }
-                Err(erro) => este.avisar(format!("Não guardei a chave: {erro}."), cx),
+                este.ligar(cx);
             });
         })
         .detach();

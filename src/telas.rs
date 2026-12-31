@@ -515,7 +515,7 @@ impl ByTune {
 
     /// O botão principal de um recado.
     fn botao_forte(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
-        self.botao_texto(id, texto).bg(branco(0.94)).text_color(preto(1.)).hover(|s| s.bg(branco(1.)))
+        botao_base(id, texto).bg(branco(0.94)).text_color(preto(1.)).hover(|s| s.bg(branco(1.)))
     }
 
     /// Linha de artista e álbum; clicar abre a página do artista.
@@ -532,21 +532,7 @@ impl ByTune {
     }
 
     fn botao_texto(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
-        div()
-            .id(id)
-            .px(px(15.))
-            .h(px(34.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded_full()
-            .border_1()
-            .border_color(branco(0.16))
-            .text_size(px(13.))
-            .text_color(branco(0.86))
-            .cursor_pointer()
-            .hover(|s| s.bg(branco(0.1)))
-            .child(texto)
+        botao_base(id, texto).hover(|s| s.bg(branco(0.1)))
     }
 
     /// A música de agora em tamanho grande, ou o que falta para o som funcionar.
@@ -560,33 +546,62 @@ impl ByTune {
         let baixar = |id: &'static str, nome: &'static str| {
             self.botao_forte(id, nome).on_click(cx.listener(|este, _, _, cx| este.baixar_soloist(cx)))
         };
-        let chave = || {
+        // Os mesmos três passos aparecem desde o começo; o da vez fica em destaque.
+        let passos = |baixado: bool| {
+            let passo = |forte: bool, id: &'static str, nome: &'static str| {
+                if forte { self.botao_forte(id, nome) } else { self.botao_texto(id, nome) }
+            };
             div()
                 .flex()
                 .flex_wrap()
+                .items_center()
                 .justify_center()
                 .gap(px(8.))
+                .child(if baixado {
+                    div()
+                        .px(px(8.))
+                        .text_size(px(13.))
+                        .text_color(branco(0.45))
+                        .child("1. Soloist baixado")
+                        .into_any_element()
+                } else {
+                    baixar("s-baixar", "1. Baixar o Soloist").into_any_element()
+                })
                 .child(
-                    self.botao_texto("s-pagina", "1. Gerar a chave no Spotify")
+                    self.botao_texto("s-pagina", "2. Gerar a chave no Spotify")
                         .on_click(|_, _, cx| cx.open_url(PAGINA_DA_CHAVE)),
                 )
                 .child(
-                    self.botao_forte("s-colar", "2. Colar a chave")
+                    passo(baixado, "s-colar", "3. Colar a chave")
                         .on_click(cx.listener(|este, _, _, cx| este.colar_chave(cx))),
                 )
-                .into_any_element()
         };
+        if self.trocando_chave {
+            let botoes = passos(true).child(self.botao_texto("s-desistir", "Cancelar").on_click(cx.listener(
+                |este, _, _, cx| {
+                    este.trocando_chave = false;
+                    cx.notify();
+                },
+            )));
+            return self
+                .recado(
+                    "Trocar a chave do Soloist",
+                    "Gere outra chave na página do Spotify, copie e clique em Colar. A de agora só sai quando a \
+                     nova entrar."
+                        .into(),
+                    Some(botoes.into_any_element()),
+                )
+                .into_any_element();
+        }
         match (&self.conexao, &self.atual) {
             (Conexao::SemPrograma, _) => {
-                let botoes = div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(self.botao_texto("s-sobre", "O que é?").on_click(|_, _, cx| cx.open_url(PAGINA_DO_SOLOIST)))
-                    .child(baixar("s-baixar", "Baixar do Spotify"));
+                let botoes = passos(false).child(
+                    self.botao_texto("s-sobre", "O que é?").on_click(|_, _, cx| cx.open_url(PAGINA_DO_SOLOIST)),
+                );
                 self.recado(
-                    "Falta o som",
-                    "Quem toca a música é o Soloist, um programa do próprio Spotify. São uns 10 MB. \
-                     Ao baixar, valem os termos de uso do Spotify."
+                    "Vamos ligar o som",
+                    "Quem toca a música é o Soloist, um programa do próprio Spotify, de uns 10 MB. Ele pede uma \
+                     chave sua, que você gera e cola aqui. Ao baixar, valem os termos de uso do Spotify."
                         .into(),
                     Some(botoes.into_any_element()),
                 )
@@ -602,21 +617,21 @@ impl ByTune {
             (Conexao::SemChave, _) => self
                 .recado(
                     "Falta a sua chave",
-                    "O Spotify dá uma chave do Soloist para cada pessoa com Premium. Gere a sua, copie e volte para cá. \
-                     Ela fica só neste PC."
+                    "Gere a chave na página do Spotify e copie. Depois volte e clique em Colar: não precisa digitar \
+                     nada. Ela é só sua e fica só neste PC."
                         .into(),
-                    Some(chave()),
+                    Some(passos(true).into_any_element()),
                 )
                 .into_any_element(),
             (Conexao::ChaveRecusada, _) => self
-                .recado("O Spotify recusou a chave", "Gere outra na página do Soloist e cole aqui.".into(), Some(chave()))
+                .recado("O Spotify recusou a chave", "Gere outra na página do Soloist e cole aqui.".into(), Some(passos(true).into_any_element()))
                 .into_any_element(),
             (Conexao::Ligando, _) => {
                 self.recado("Ligando o som…", "Leva alguns segundos.".into(), None).into_any_element()
             }
             (Conexao::SemConta, _) => {
                 let trocar = self.botao_texto("s-trocar", "Trocar a chave").on_click(cx.listener(|este, _, _, cx| {
-                    este.conexao = Conexao::SemChave;
+                    este.trocando_chave = true;
                     cx.notify();
                 }));
                 self.recado("Falta conectar a sua conta", parear.into(), Some(trocar.into_any_element()))
@@ -1004,7 +1019,8 @@ impl ByTune {
                 d.child(div().text_size(px(13.5)).text_color(cor(0xff9a8b)).child(motivo))
             })
             .child(texto(
-                "O Spotify pede um cadastro grátis de app, uma vez só. No painel, crie um app com o \
+                "É para ver playlists, Curtidas e busca, e não tem a ver com a chave do som. O Spotify pede um \
+                 cadastro grátis de app, uma vez só. No painel, crie um app com o \
                  endereço de retorno abaixo, copie o Client ID e volte para cá."
                     .into(),
             ))
@@ -1855,10 +1871,23 @@ impl ByTune {
                 };
                 d.child(div().h(px(1.)).my(px(5.)).bg(branco(0.08)))
                     .child(div().text_size(px(12.5)).text_color(branco(0.62)).child(texto))
-                    .child(div().flex().child(
-                        self.botao_texto("s-renovar", "Atualizar o Soloist")
-                            .on_click(cx.listener(|este, _, _, cx| este.baixar_soloist(cx))),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                self.botao_texto("s-renovar", "Atualizar")
+                                    .on_click(cx.listener(|este, _, _, cx| este.baixar_soloist(cx))),
+                            )
+                            .child(self.botao_texto("s-outra", "Trocar a chave").on_click(cx.listener(
+                                |este, _, _, cx| {
+                                    este.ver_ajustes = false;
+                                    este.trocando_chave = true;
+                                    este.ir(Pagina::Inicio, cx);
+                                    cx.notify();
+                                },
+                            ))),
+                    )
             })
             .when(self.demo.is_none() && self.biblioteca.acesso == Acesso::Pronto, |d| {
                 d.child(div().h(px(1.)).my(px(5.)).bg(branco(0.08)))
@@ -1992,4 +2021,22 @@ impl Render for ByTune {
                 .child(self.ajustes(cx))
             })
     }
+}
+
+/// A forma dos botões de texto. O efeito do mouse fica com quem chama, porque só pode ser definido uma vez.
+fn botao_base(id: &'static str, texto: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(15.))
+        .h(px(34.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(branco(0.16))
+        .text_size(px(13.))
+        .text_color(branco(0.86))
+        .cursor_pointer()
+        .child(texto)
 }

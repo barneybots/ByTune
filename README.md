@@ -21,13 +21,14 @@ O som vem do Soloist, o player oficial do Spotify sem janela; os dados vêm da A
 
 1. Baixe o instalador em [Releases](https://github.com/barneybots/ByTune/releases/latest) e abra. Ele não
    tem assinatura digital, então o Windows pode avisar: "Mais informações", "Executar assim mesmo".
-2. No ByTune, clique em "Baixar do Spotify" para pegar o Soloist.
-3. Gere a sua chave do Soloist pelo botão, copie e clique em "Colar a chave".
+2. No Início do ByTune, clique em "1. Baixar o Soloist". É o programa do Spotify que toca o som.
+3. Clique em "2. Gerar a chave no Spotify", crie a chave na página que abre e copie. De volta ao ByTune,
+   clique em "3. Colar a chave". Não há campo para digitar: ele pega o que está copiado.
 4. No Spotify do PC ou do celular, toque uma música e escolha "ByTune" na lista de aparelhos.
 5. Para ver playlists, Curtidas e busca, siga a parte [Biblioteca](#biblioteca).
 
 Precisa de Spotify Premium e foi testado no Windows 11 de 64 bits. A chave e o Client ID são de cada pessoa: não
-use os de outra nem passe os seus.
+use os de outra nem passe os seus. Para trocar a chave depois, abra os ajustes.
 
 ## Compilar
 
