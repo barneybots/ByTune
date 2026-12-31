@@ -19,13 +19,16 @@ use serde_json::json;
 use crate::{
     biblioteca::Biblioteca,
     capas::{self, Capas},
-    dados, instalar,
+    dados,
+    dormir::Dormir,
+    instalar,
     letra::Painel,
     musica::{Musica, Origem, nome_da_qualidade},
     recursos,
+    saida::{self, Saida},
     sistema::{self, Acao, Midia},
-    soloist::{self, Conexao, Evento, Mensagem, NaFila, Pasta, Posicao},
-    som::{LIMITE, Som},
+    soloist::{self, Conexao, Evento, Mensagem, NaFila, Partida, Pasta, Posicao},
+    som::{LIMITE, Nivel, Som},
 };
 
 pub const PLAYLISTS_NO_INICIO: usize = 6;
@@ -87,6 +90,16 @@ pub enum Barra {
     Faixa(usize),
 }
 
+/// Caixa aberta por cima da janela. Só uma por vez.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Caixa {
+    Ajustes,
+    Som,
+    Dormir,
+    /// Escolher em qual playlist a música entra.
+    Playlists,
+}
+
 impl Barra {
     fn do_som(self) -> bool {
         matches!(self, Barra::Grave | Barra::Faixa(_))
@@ -102,7 +115,7 @@ struct Retomar {
 }
 
 /// O que fica salvo entre uma abertura e outra.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ajustes {
     pub vidro: Vidro,
@@ -111,11 +124,22 @@ pub struct Ajustes {
     /// Fechar a janela deixa a música tocando, com o ícone perto do relógio.
     pub bandeja: bool,
     pub som: Som,
+    pub nivel: Nivel,
+    /// `None` segue a saída padrão do Windows.
+    pub saida: Option<Saida>,
 }
 
 impl Default for Ajustes {
     fn default() -> Self {
-        Self { vidro: Vidro::Desfocado, escuro: 0.5, volume: 0.4, bandeja: false, som: Som::default() }
+        Self {
+            vidro: Vidro::Desfocado,
+            escuro: 0.5,
+            volume: 0.4,
+            bandeja: false,
+            som: Som::default(),
+            nivel: Nivel::default(),
+            saida: None,
+        }
     }
 }
 
@@ -163,12 +187,20 @@ pub struct ByTune {
     pub ver_fila: bool,
     pub ver_anteriores: bool,
     pub aviso: Option<SharedString>,
-    pub ver_ajustes: bool,
-    pub ver_som: bool,
+    pub caixa: Option<Caixa>,
     pub painel: Painel,
+    pub dormir: Dormir,
     pub som: Som,
-    /// O som com que o Soloist foi aberto.
-    som_aberto: Som,
+    pub nivel: Nivel,
+    pub saida: Option<Saida>,
+    /// As saídas ligadas, lidas ao abrir a caixa do som.
+    pub saidas: Vec<Saida>,
+    /// A escolhida não estava ligada quando o Soloist abriu.
+    pub sem_saida: bool,
+    /// Com o que o Soloist foi aberto.
+    aberto_com: Partida,
+    /// Você escolheu de novo uma saída que faltava: reabre mesmo sem mudança.
+    insistir: bool,
     /// O Soloist está reabrindo só para trocar o som; a tela segue mostrando a música.
     pub trocando_som: bool,
     retomar: Option<Retomar>,
@@ -252,11 +284,16 @@ impl ByTune {
             ver_fila: true,
             ver_anteriores: false,
             aviso: None,
-            ver_ajustes: false,
-            ver_som: false,
+            caixa: None,
             painel: Painel::default(),
+            dormir: Dormir::default(),
             som: ajustes.som,
-            som_aberto: ajustes.som,
+            nivel: ajustes.nivel,
+            saida: ajustes.saida,
+            saidas: Vec::new(),
+            sem_saida: false,
+            aberto_com: Partida::default(),
+            insistir: false,
             trocando_som: false,
             retomar: None,
             espera_som: None,
@@ -369,8 +406,7 @@ impl ByTune {
     fn esconder(&mut self, cx: &mut Context<Self>) {
         let Some(janela) = self.janela else { return };
         self.escondida = true;
-        self.ver_ajustes = false;
-        self.ver_som = false;
+        self.caixa = None;
         sistema::esconder(janela);
         self.atualizar_capas(cx);
     }
@@ -400,6 +436,8 @@ impl ByTune {
             volume: self.volume,
             bandeja: self.bandeja,
             som: self.som,
+            nivel: self.nivel,
+            saida: self.saida.clone(),
         };
         if let Some(pai) = pasta.ajustes().parent() {
             let _ = std::fs::create_dir_all(pai);
@@ -435,11 +473,12 @@ impl ByTune {
         self.comandos = Some(envia_comando);
         self.pedi_fila = false;
         self.conexao = Conexao::Ligando;
-        let volume = (self.volume * 100.).round() as u8;
-        self.som_aberto = self.som;
+        self.aberto_com = self.partida();
+        self.sem_saida = false;
+        self.insistir = false;
         let motor = cx
             .background_executor()
-            .spawn(soloist::manter(pasta, volume, self.som, comandos, envia_evento));
+            .spawn(soloist::manter(pasta, self.aberto_com.clone(), comandos, envia_evento));
         self.ligacao = Some(cx.spawn(async move |este, cx| {
             let _motor = motor;
             while let Some(evento) = eventos.next().await {
@@ -449,6 +488,48 @@ impl ByTune {
             }
         }));
         cx.notify();
+    }
+
+    fn partida(&self) -> Partida {
+        Partida {
+            volume: (self.volume * 100.).round() as u8,
+            som: self.som,
+            nivel: self.nivel,
+            saida: self.saida.as_ref().map(|s| s.id.clone()),
+        }
+    }
+
+    pub fn mudar_nivel(&mut self, nivel: Nivel, cx: &mut Context<Self>) {
+        self.nivel = nivel;
+        self.agendar_som(cx);
+    }
+
+    pub fn mudar_saida(&mut self, saida: Option<Saida>, cx: &mut Context<Self>) {
+        self.insistir = self.sem_saida && saida.is_some();
+        self.saida = saida;
+        self.agendar_som(cx);
+    }
+
+    /// Fones entram e saem, então a lista é lida toda vez que a caixa do som abre.
+    fn ler_saidas(&mut self, cx: &mut Context<Self>) {
+        if self.demo.is_some() {
+            self.saidas = ["Alto-falantes", "Fone Bluetooth", "Monitor"]
+                .map(|n| Saida { id: n.into(), nome: n.into() })
+                .to_vec();
+            return;
+        }
+        let leitura = cx.background_executor().spawn(async { saida::listar() });
+        cx.spawn(async move |este, cx| {
+            let lidas = leitura.await;
+            let _ = este.update(cx, |este, cx| {
+                match lidas {
+                    Ok(lidas) => este.saidas = lidas,
+                    Err(erro) => eprintln!("não li as saídas de som: {erro}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Mudou o equalizador: salva já e reabre o Soloist quando os toques pararem.
@@ -471,7 +552,8 @@ impl ByTune {
 
     fn aplicar_som(&mut self, cx: &mut Context<Self>) {
         // Soltar a barra agenda de novo.
-        if self.som.soa_como(&self.som_aberto) || self.arrasto.is_some_and(Barra::do_som) {
+        let igual = self.partida().soa_como(&self.aberto_com) && !self.insistir;
+        if igual || self.arrasto.is_some_and(Barra::do_som) {
             return;
         }
         match self.conexao {
@@ -558,7 +640,7 @@ impl ByTune {
     pub fn baixar_soloist(&mut self, cx: &mut Context<Self>) {
         let Some(pasta) = self.pasta.clone().filter(|_| self.baixando.is_none()) else { return };
         self.baixando = Some(0);
-        self.ver_ajustes = false;
+        self.caixa = None;
         let (envia, mut partes) = mpsc::unbounded();
         let trabalho = cx.background_executor().spawn(async move {
             instalar::baixar(&pasta, |parte| {
@@ -663,6 +745,10 @@ impl ByTune {
                     self.enviar(json!({ "command": "get_state" }));
                     self.pedir_fila();
                 }
+            }
+            Evento::SemSaida => {
+                self.sem_saida = true;
+                self.avisar("A saída de som escolhida não está ligada. Usei a padrão do Windows.", cx);
             }
             Evento::Mensagem(mensagem) => self.aplicar(*mensagem, cx),
         }
@@ -849,6 +935,10 @@ impl ByTune {
             let linhas = lista.itens.iter().skip(b.visiveis.start).take(b.visiveis.len());
             precisa.extend(linhas.flatten().filter_map(|m| m.capa_pequena.clone()));
         }
+        if self.caixa == Some(Caixa::Playlists) {
+            let minhas = b.minhas_playlists().skip(b.visiveis_escolha.start).take(b.visiveis_escolha.len());
+            precisa.extend(minhas.filter_map(|c| c.capa_pequena.clone()));
+        }
         let listas = self.seguintes.iter().chain(&self.anteriores);
         precisa.extend(listas.filter_map(|m| m.capa_pequena.clone()));
         for imagem in self.capas.manter(precisa) {
@@ -899,6 +989,20 @@ impl ByTune {
     }
 
     // ---- Navegação ----
+
+    /// Abre a caixa, ou fecha se for a que já está aberta.
+    pub fn alternar_caixa(&mut self, caixa: Caixa, cx: &mut Context<Self>) {
+        self.caixa = (self.caixa != Some(caixa)).then_some(caixa);
+        if self.caixa == Some(Caixa::Som) {
+            self.ler_saidas(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn fechar_caixa(&mut self, cx: &mut Context<Self>) {
+        self.caixa = None;
+        cx.notify();
+    }
 
     pub fn ir(&mut self, pagina: Pagina, cx: &mut Context<Self>) {
         if self.pagina == pagina {
@@ -978,6 +1082,7 @@ impl ByTune {
         }
         let agora = self.marco.1 + self.marco.0.elapsed().as_secs_f32();
         self.segundos = agora.min(self.duracao());
+        self.conferir_dormir(agora, cx);
         if self.demo.is_some() && agora >= self.duracao() {
             self.fim_da_faixa_demo();
         }
@@ -1119,8 +1224,7 @@ impl ByTune {
 
     pub fn alternar_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mini = !self.mini;
-        self.ver_ajustes = false;
-        self.ver_som = false;
+        self.caixa = None;
         if self.mini {
             self.tamanho_normal = window.viewport_size();
             window.resize(size(px(380.), px(132.)));

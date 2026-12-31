@@ -6,17 +6,18 @@
 use std::{ops::Range, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Background, BoxShadow, Context, CursorStyle, Div, ElementInputHandler, FontWeight,
+    Animation, AnimationExt, AnyElement, Background, Context, CursorStyle, Div, ElementInputHandler, FontWeight,
     Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Render, SharedString,
     Stateful, Svg, Window, WindowControlArea, canvas, div, ease_out_quint, hsla, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, svg, uniform_list, UniformListScrollHandle, ClipboardItem,
+    linear_gradient, prelude::*, px, rgb, svg, uniform_list, UniformListScrollHandle, ClipboardItem,
 };
 
 use crate::{
     biblioteca::{Aba, Acesso, Colecao, PAINEL, RETORNO},
+    caixas::{dica, quadro},
     dados::{milhar, tempo},
     estado::{
-        ALBUNS_NO_INICIO, Barra, ByTune, PLAYLISTS_NO_INICIO, Pagina, Repetir, Vidro, album_demo,
+        ALBUNS_NO_INICIO, Barra, ByTune, Caixa, PLAYLISTS_NO_INICIO, Pagina, Repetir, Vidro, album_demo,
     },
     instalar::{PAGINA_DA_CHAVE, PAGINA_DO_SOLOIST},
     musica::Musica,
@@ -31,7 +32,7 @@ pub fn branco(alfa: f32) -> Hsla {
     hsla(0., 0., 1., alfa)
 }
 
-fn preto(alfa: f32) -> Hsla {
+pub fn preto(alfa: f32) -> Hsla {
     hsla(250. / 360., 0.18, 0.055, alfa)
 }
 
@@ -39,7 +40,7 @@ fn cor(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-fn icone(nome: &str, tamanho: f32, tinta: Hsla) -> Svg {
+pub fn icone(nome: &str, tamanho: f32, tinta: Hsla) -> Svg {
     svg()
         .path(SharedString::from(format!("icones/{nome}.svg")))
         .size(px(tamanho))
@@ -53,6 +54,9 @@ const ALTURA_LOGO: f32 = 24.;
 
 /// Abaixo disso a lateral some.
 const LARGURA_LATERAL: f32 = 780.;
+
+/// Abaixo disso a fila some.
+const LARGURA_FILA: f32 = 1080.;
 
 /// Painel de vidro: preto translúcido, fio claro na borda e um reflexo leve no topo.
 fn painel(escuro: f32) -> Div {
@@ -113,7 +117,7 @@ fn botao_tocar(id: impl Into<gpui::ElementId>, tocando: bool, tamanho: f32) -> S
 }
 
 /// Pílula de escolher uma aba.
-fn pilula(id: &'static str, rotulo: &'static str, acesa: bool) -> Stateful<Div> {
+pub fn pilula(id: &'static str, rotulo: &'static str, acesa: bool) -> Stateful<Div> {
     div()
         .id(id)
         .px(px(12.))
@@ -142,7 +146,7 @@ pub fn titulo(texto: impl Into<SharedString>, tamanho: f32) -> Div {
 }
 
 /// Duas linhas (nome e detalhe) que cortam com reticências em vez de empurrar o resto.
-fn duas_linhas(a: impl Into<SharedString>, b: impl Into<SharedString>, tinta: Hsla) -> Div {
+pub fn duas_linhas(a: impl Into<SharedString>, b: impl Into<SharedString>, tinta: Hsla) -> Div {
     div()
         .flex()
         .flex_col()
@@ -175,7 +179,7 @@ impl ByTune {
         )
     }
 
-    fn capa_de(&self, url: Option<&SharedString>, lado: f32) -> AnyElement {
+    pub fn capa_de(&self, url: Option<&SharedString>, lado: f32) -> AnyElement {
         if let Some(album) = url.and_then(|u| album_demo(u)) {
             return self.capa_album(album, lado).into_any_element();
         }
@@ -267,11 +271,7 @@ impl ByTune {
                     })
                     .child(
                         botao("ajustes", "ajustes", 16., branco(0.75)).mr(px(6.)).on_click(
-                            cx.listener(|este, _, _, cx| {
-                                este.ver_ajustes = !este.ver_ajustes;
-                                este.ver_som = false;
-                                cx.notify();
-                            }),
+                            cx.listener(|este, _, _, cx| este.alternar_caixa(Caixa::Ajustes, cx)),
                         ),
                     )
                     .child(controle("minimizar", "minimizar", WindowControlArea::Min, false))
@@ -516,7 +516,7 @@ impl ByTune {
     }
 
     /// O botão principal de um recado.
-    fn botao_forte(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
+    pub fn botao_forte(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
         botao_base(id, texto).bg(branco(0.94)).text_color(preto(1.)).hover(|s| s.bg(branco(1.)))
     }
 
@@ -533,7 +533,7 @@ impl ByTune {
             .into_any_element()
     }
 
-    fn botao_texto(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
+    pub fn botao_texto(&self, id: &'static str, texto: &'static str) -> Stateful<Div> {
         botao_base(id, texto).hover(|s| s.bg(branco(0.1)))
     }
 
@@ -1308,6 +1308,11 @@ impl ByTune {
             .into_any_element()
     }
 
+    /// Só músicas do Spotify entram em playlists; arquivos do PC não.
+    fn da_para_guardar(&self, m: &Musica) -> bool {
+        self.biblioteca.acesso == Acesso::Pronto && (self.demo.is_some() || m.uri.starts_with("spotify:track:"))
+    }
+
     fn linha(&self, linha: usize, cx: &mut Context<Self>) -> AnyElement {
         let base = div()
             .id(("linha", linha))
@@ -1386,6 +1391,29 @@ impl ByTune {
                     .text_color(branco(0.5))
                     .child(m.album.clone()),
             )
+            .when(self.da_para_guardar(m), |d| {
+                let musica = m.clone();
+                d.child(
+                    div()
+                        .id(("l-guardar", linha))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(29.))
+                        .mr(px(-10.))
+                        .rounded_full()
+                        .opacity(0.)
+                        .group_hover("linha", |s| s.opacity(1.))
+                        .hover(|s| s.bg(branco(0.1)))
+                        .child(icone("playlist", 15., branco(0.7)))
+                        .tooltip(dica("Pôr numa playlist"))
+                        .on_click(cx.listener(move |este, _, _, cx| {
+                            cx.stop_propagation();
+                            este.escolher_playlist(musica.clone(), cx);
+                        })),
+                )
+            })
             .when(self.demo.is_none() && m.uri.starts_with("spotify:track:"), |d| {
                 let (uri, nome) = (m.uri.clone(), m.titulo.clone());
                 d.child(
@@ -1401,6 +1429,7 @@ impl ByTune {
                         .group_hover("linha", |s| s.opacity(1.))
                         .hover(|s| s.bg(branco(0.1)))
                         .child(icone("mais", 15., branco(0.7)))
+                        .tooltip(dica("Pôr na fila"))
                         .on_click(cx.listener(move |este, _, _, cx| {
                             cx.stop_propagation();
                             este.enfileirar(uri.clone(), nome.clone(), cx);
@@ -1648,9 +1677,17 @@ impl ByTune {
             .child(tempo(segundos as u32))
     }
 
-    fn player(&self, estreito: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn player(&self, largura: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let (nome, artista) = self.nome_e_artista();
+        let estreito = largura < LARGURA_FILA;
+        // Em janela estreita os botões novos espremeriam o volume e o nome da música.
+        let cabe = largura >= 900.;
         let coracao = self.atual.as_ref().and_then(|m| self.coracao("c-curtir", &m.uri, 16., cx));
+        let guardar = self.atual.clone().filter(|m| cabe && self.da_para_guardar(m)).map(|m| {
+            botao("c-guardar", "playlist", 16., branco(0.5))
+                .tooltip(dica("Pôr numa playlist"))
+                .on_click(cx.listener(move |este, _, _, cx| este.escolher_playlist(m.clone(), cx)))
+        });
         painel((self.escuro + 0.1).min(1.))
             .flex()
             .flex_none()
@@ -1664,7 +1701,7 @@ impl ByTune {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(13.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .id("c-capa")
@@ -1681,10 +1718,10 @@ impl ByTune {
                     )
                     .child(
                         duas_linhas(nome, artista, branco(0.96))
-                            .flex_none()
+                            .flex_initial()
                             .max_w(px(170.)),
                     )
-                    .children(coracao),
+                    .child(div().flex().flex_none().children(coracao).children(guardar)),
             )
             .child(
                 div()
@@ -1729,13 +1766,17 @@ impl ByTune {
                     })
                     .child(
                         chave("c-som", "equalizador", 17., self.tinta_ativa(self.som.age()), self.som.age()).on_click(
-                            cx.listener(|este, _, _, cx| {
-                                este.ver_som = !este.ver_som;
-                                este.ver_ajustes = false;
-                                cx.notify();
-                            }),
+                            cx.listener(|este, _, _, cx| este.alternar_caixa(Caixa::Som, cx)),
                         ),
                     )
+                    .when(cabe, |d| {
+                        let ligado = self.dormir.quando.is_some();
+                        d.child(
+                            chave("c-dormir", "dormir", 17., self.tinta_ativa(ligado), ligado)
+                                .tooltip(dica("Timer para dormir"))
+                                .on_click(cx.listener(|este, _, _, cx| este.alternar_caixa(Caixa::Dormir, cx))),
+                        )
+                    })
                     .child(
                         botao(
                             "c-mudo",
@@ -1873,6 +1914,17 @@ impl ByTune {
             .child(div().text_size(px(11.)).text_color(branco(0.55)).child(FAIXAS[n].1))
     }
 
+    fn caixa_som(&self, altura: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        // Em janela baixa a caixa rola em vez de passar do topo.
+        quadro("caixa-som", 380.)
+            .absolute()
+            .bottom(px(108.))
+            .right(px(14.))
+            .max_h(px((altura - 124.).max(160.)))
+            .overflow_y_scroll()
+            .child(self.equalizador(cx))
+    }
+
     fn equalizador(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ligado = self.som.ligado;
         let recado = if self.trocando_som {
@@ -1881,28 +1933,9 @@ impl ByTune {
             "A cada mudança, a música para por alguns segundos e continua de onde estava."
         };
         div()
-            .id("caixa-som")
-            .absolute()
-            .bottom(px(108.))
-            .right(px(14.))
-            .w(px(380.))
-            .p(px(16.))
             .flex()
             .flex_col()
             .gap(px(12.))
-            .rounded(px(18.))
-            .border_1()
-            .border_color(branco(0.12))
-            .bg(preto(1.))
-            .shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.5),
-                offset: point(px(0.), px(18.)),
-                blur_radius: px(48.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            // Clicar aqui dentro não pode contar como clique fora, que fecha a caixa.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div().flex().items_center().justify_between().child(titulo("Equalizador", 16.)).child(
                     pilula("q-ligar", if ligado { "Ligado" } else { "Desligado" }, ligado).on_click(cx.listener(
@@ -1937,6 +1970,7 @@ impl ByTune {
             })))
             .child(div().h(px(1.)).bg(branco(0.08)))
             .child(div().flex().children((0..FAIXAS.len()).map(|n| self.faixa(n, cx).into_any_element()).collect::<Vec<_>>()))
+            .child(self.resto_do_som(cx))
             .when(self.demo.is_none(), |d| {
                 // Altura de duas linhas sempre, para a caixa não pular quando o recado muda.
                 d.child(div().h(px(32.)).text_size(px(12.)).line_height(px(16.)).text_color(branco(0.55)).child(recado))
@@ -1971,28 +2005,13 @@ impl ByTune {
             ("v-solido", "Sólido", Vidro::Solido),
         ];
         let tons = [("e-claro", "Claro", 0.3), ("e-medio", "Médio", 0.5), ("e-escuro", "Escuro", 0.72)];
-        div()
-            .id("caixa-ajustes")
+        quadro("caixa-ajustes", 290.)
             .absolute()
             .top(px(48.))
             .right(px(14.))
-            .w(px(290.))
-            .p(px(16.))
             .flex()
             .flex_col()
             .gap(px(9.))
-            .rounded(px(18.))
-            .border_1()
-            .border_color(branco(0.12))
-            .bg(preto(1.))
-            .shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.5),
-                offset: point(px(0.), px(18.)),
-                blur_radius: px(48.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .occlude()
             .child(titulo("Ajustes", 16.))
             .child(rotulo("Fundo da janela"))
             .child(grupo().children(vidros.map(|(id, nome, vidro)| {
@@ -2040,7 +2059,7 @@ impl ByTune {
                             )
                             .child(self.botao_texto("s-outra", "Trocar a chave").on_click(cx.listener(
                                 |este, _, _, cx| {
-                                    este.ver_ajustes = false;
+                                    este.caixa = None;
                                     este.trocando_chave = true;
                                     este.ir(Pagina::Inicio, cx);
                                     cx.notify();
@@ -2057,13 +2076,13 @@ impl ByTune {
                             .gap(px(8.))
                             .child(self.botao_texto("b-atualizar", "Atualizar").on_click(cx.listener(
                                 |este, _, _, cx| {
-                                    este.ver_ajustes = false;
+                                    este.caixa = None;
                                     este.atualizar_biblioteca(cx);
                                 },
                             )))
                             .child(self.botao_texto("b-sair", "Desconectar").on_click(cx.listener(
                                 |este, _, _, cx| {
-                                    este.ver_ajustes = false;
+                                    este.caixa = None;
                                     este.desconectar(cx);
                                 },
                             ))),
@@ -2074,7 +2093,8 @@ impl ByTune {
 
 impl Render for ByTune {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let largura = f32::from(window.viewport_size().width);
+        let tamanho = window.viewport_size();
+        let (largura, altura) = (f32::from(tamanho.width), f32::from(tamanho.height));
         let raiz = div()
             .id("raiz")
             .track_focus(&self.foco)
@@ -2114,6 +2134,8 @@ impl Render for ByTune {
                     }
                     "m" if ctrl => este.alternar_mini(window, cx),
                     "l" if ctrl => este.alternar_letra(cx),
+                    "t" if ctrl => este.alternar_caixa(Caixa::Dormir, cx),
+                    "escape" if este.caixa.is_some() => este.fechar_caixa(cx),
                     _ => {}
                 }
             }));
@@ -2121,7 +2143,7 @@ impl Render for ByTune {
         if self.mini {
             return raiz.child(self.modo_mini(cx));
         }
-        let estreito = largura < 1080.;
+        let estreito = largura < LARGURA_FILA;
         raiz.child(self.barra_titulo(largura, cx))
             .child(
                 div()
@@ -2160,34 +2182,26 @@ impl Render for ByTune {
                     ),
                 )
             })
-            .child(div().flex_none().p(px(12.)).pt(px(10.)).child(self.player(estreito, cx)))
-            .when(self.ver_ajustes, |d| {
-                // Cobre a janela inteira: clicar em qualquer lugar fora da caixa fecha.
-                d.child(
-                    div().id("fora").absolute().inset_0().occlude().on_click(cx.listener(
-                        |este, _, _, cx| {
-                            este.ver_ajustes = false;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(self.ajustes(cx))
-            })
-            .when(self.ver_som, |d| {
-                // A caixa fica dentro da camada: assim arrastar uma barra funciona até fora dela.
+            .child(div().flex_none().p(px(12.)).pt(px(10.)).child(self.player(largura, cx)))
+            .when_some(self.caixa, |d, caixa| {
+                let aberta = match caixa {
+                    Caixa::Ajustes => Some(self.ajustes(cx).into_any_element()),
+                    Caixa::Som => Some(self.caixa_som(altura, cx).into_any_element()),
+                    Caixa::Dormir => Some(self.caixa_dormir(cx)),
+                    Caixa::Playlists => self.caixa_playlists(altura, cx),
+                };
+                // Cobre a janela inteira: clicar em qualquer lugar fora da caixa fecha. A caixa fica dentro da
+                // camada, assim arrastar uma barra funciona até fora dela.
                 d.child(
                     div()
-                        .id("fora-som")
+                        .id("fora")
                         .absolute()
                         .inset_0()
                         .occlude()
                         .on_mouse_move(cx.listener(|este, e: &MouseMoveEvent, _, cx| este.arrastar(e, cx)))
                         .on_mouse_up(MouseButton::Left, cx.listener(|este, _, _, cx| este.soltar_barra(cx)))
-                        .on_click(cx.listener(|este, _, _, cx| {
-                            este.ver_som = false;
-                            cx.notify();
-                        }))
-                        .child(self.equalizador(cx)),
+                        .on_click(cx.listener(|este, _, _, cx| este.fechar_caixa(cx)))
+                        .children(aberta),
                 )
             })
     }

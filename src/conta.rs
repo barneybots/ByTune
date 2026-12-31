@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ureq::{Agent, Body, http::Response};
 
@@ -22,7 +22,8 @@ const API: &str = "https://api.spotify.com/v1";
 const TOKEN: &str = "https://accounts.spotify.com/api/token";
 const PERMISSOES: &str = "playlist-read-private playlist-read-collaborative user-library-read \
                           user-library-modify user-modify-playback-state user-top-read \
-                          user-read-recently-played";
+                          user-read-recently-played playlist-modify-public \
+                          playlist-modify-private";
 const ESPERA_LOGIN: Duration = Duration::from_secs(300);
 const MAXIMO_RESPOSTA: u64 = 8 * 1024 * 1024;
 
@@ -304,6 +305,8 @@ enum Verbo {
     Ler,
     Por,
     Tirar,
+    /// Repetir um destes faria a mesma coisa duas vezes.
+    Acrescentar,
 }
 
 impl Conta {
@@ -371,8 +374,12 @@ impl Conta {
             let enviado = match verbo {
                 Verbo::Ler => self.agente.get(&url).header("Authorization", &acesso).call(),
                 Verbo::Tirar => self.agente.delete(&url).header("Authorization", &acesso).call(),
-                Verbo::Por => {
-                    let pedido = self.agente.put(&url).header("Authorization", &acesso);
+                Verbo::Por | Verbo::Acrescentar => {
+                    let pedido = match verbo {
+                        Verbo::Por => self.agente.put(&url),
+                        _ => self.agente.post(&url),
+                    };
+                    let pedido = pedido.header("Authorization", &acesso);
                     match corpo {
                         Some(corpo) => {
                             pedido.header("Content-Type", "application/json").send(corpo.to_string())
@@ -404,7 +411,7 @@ impl Conta {
                     esperas += 1;
                     std::thread::sleep(espera);
                 }
-                500..=599 if esperas < 1 => {
+                500..=599 if esperas < 1 && !matches!(verbo, Verbo::Acrescentar) => {
                     esperas += 1;
                     std::thread::sleep(Duration::from_millis(800));
                 }
@@ -423,6 +430,17 @@ impl Conta {
 
     pub fn playlists(&self, inicio: usize) -> Result<Folha<PlaylistApi>, Falha> {
         self.ler(&format!("/me/playlists?limit=50&offset={inicio}"))
+    }
+
+    /// O seu nome interno no Spotify, para saber quais playlists são suas.
+    pub fn quem_sou(&self) -> Result<String, Falha> {
+        self.ler::<Autor>("/me").map(|eu| eu.id)
+    }
+
+    /// Põe a música no fim da playlist.
+    pub fn por_na_playlist(&self, playlist: &str, uri: &str) -> Result<(), Falha> {
+        let corpo = json!({ "uris": [uri] });
+        self.pedir(Verbo::Acrescentar, &format!("/playlists/{}/items", codificar(playlist)), Some(&corpo)).map(drop)
     }
 
     pub fn albuns(&self, inicio: usize) -> Result<Folha<AlbumSalvo>, Falha> {
@@ -530,6 +548,8 @@ pub struct Imagem {
 #[serde(default)]
 pub struct Autor {
     #[serde(deserialize_with = "ou_vazio")]
+    pub id: String,
+    #[serde(deserialize_with = "ou_vazio")]
     pub uri: String,
     #[serde(deserialize_with = "ou_vazio")]
     pub name: String,
@@ -552,6 +572,8 @@ pub struct PlaylistApi {
     #[serde(deserialize_with = "ou_vazio")]
     pub images: Vec<Imagem>,
     pub owner: Option<Autor>,
+    #[serde(deserialize_with = "ou_vazio")]
+    pub collaborative: bool,
     pub items: Option<Total>,
     pub tracks: Option<Total>,
 }

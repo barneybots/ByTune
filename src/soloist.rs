@@ -24,7 +24,10 @@ use windows::Win32::{
     },
 };
 
-use crate::som::Som;
+use crate::{
+    saida,
+    som::{Nivel, Som},
+};
 
 pub const SEM_JANELA: u32 = 0x0800_0000;
 const CODIGO_VENCIDO: i32 = 10;
@@ -46,8 +49,27 @@ pub enum Conexao {
     Erro(String),
 }
 
+/// O que o Soloist só lê ao abrir. Mudar qualquer coisa daqui pede para reabrir ele.
+#[derive(Clone, Debug, Default)]
+pub struct Partida {
+    pub volume: u8,
+    pub som: Som,
+    pub nivel: Nivel,
+    /// Nome interno da saída de som; sem ela, vale a padrão do Windows.
+    pub saida: Option<String>,
+}
+
+impl Partida {
+    /// Reabrir não mudaria nada do que se ouve. O volume não conta: ele muda com tudo aberto.
+    pub fn soa_como(&self, outra: &Self) -> bool {
+        self.som.soa_como(&outra.som) && self.nivel == outra.nivel && self.saida == outra.saida
+    }
+}
+
 pub enum Evento {
     Conexao(Conexao),
+    /// A saída escolhida não está ligada, e o som foi para a padrão do Windows.
+    SemSaida,
     Mensagem(Box<Mensagem>),
 }
 
@@ -234,10 +256,10 @@ struct Processo {
 unsafe impl Send for Processo {}
 
 impl Processo {
-    fn abrir(pasta: &Pasta, volume: u8, som: Som) -> Result<Self> {
+    fn abrir(pasta: &Pasta, partida: &Partida, saida: Option<&str>) -> Result<Self> {
         let dados = pasta.dados();
         // Sem o equalizador ainda há música, então um erro aqui não impede de abrir.
-        if let Err(erro) = som.gravar(&dados) {
+        if let Err(erro) = partida.som.gravar(&dados) {
             eprintln!("não gravei o equalizador: {erro}");
         }
         // Sobras de uma execução que foi encerrada à força apontariam para uma porta morta.
@@ -245,7 +267,9 @@ impl Processo {
         let _ = fs::remove_file(dados.join("ws.addr"));
         let registro = File::create(pasta.registro()).context("não criei o registro do Soloist")?;
         let filho = Command::new(pasta.programa())
-            .args(["-n", "ByTune", "-z", "500", "--ws", "127.0.0.1:0", "-i", &volume.to_string()])
+            .args(["-n", "ByTune", "-z", "500", "--ws", "127.0.0.1:0", "-i", &partida.volume.to_string()])
+            .args(["--volume-normalization", partida.nivel.opcao()])
+            .args(saida.into_iter().flat_map(|id| ["-d", id]))
             .arg("-D")
             .arg(&dados)
             .arg("-C")
@@ -299,8 +323,7 @@ impl Drop for Processo {
 /// Mantém o Soloist ligado até `comandos` fechar. Se ele cair, tenta de novo algumas vezes.
 pub async fn manter(
     pasta: Pasta,
-    volume: u8,
-    som: Som,
+    partida: Partida,
     mut comandos: mpsc::UnboundedReceiver<String>,
     eventos: mpsc::UnboundedSender<Evento>,
 ) {
@@ -308,7 +331,7 @@ pub async fn manter(
     loop {
         let _ = eventos.unbounded_send(Evento::Conexao(Conexao::Ligando));
         let inicio = Instant::now();
-        let erro = match sessao(&pasta, volume, som, &mut comandos, &eventos).await {
+        let erro = match sessao(&pasta, &partida, &mut comandos, &eventos).await {
             Ok(()) => return,
             Err(erro) => erro,
         };
@@ -355,14 +378,23 @@ async fn conectar(porta: u16) -> Result<Canal> {
     }
 }
 
-async fn abrir(pasta: &Pasta, volume: u8, som: Som) -> Result<(Option<Processo>, Canal)> {
+async fn abrir(
+    pasta: &Pasta,
+    partida: &Partida,
+    eventos: &mpsc::UnboundedSender<Evento>,
+) -> Result<(Option<Processo>, Canal)> {
     // Já existe um Soloist nosso rodando (outra janela do ByTune, por exemplo): usa ele.
     if let Some(porta) = pasta.porta()
         && let Ok(canal) = conectar(porta).await
     {
         return Ok((None, canal));
     }
-    let mut processo = Processo::abrir(pasta, volume, som)?;
+    // Um fone desligado deixaria a música muda.
+    let saida = partida.saida.as_deref().filter(|id| saida::ligada(id));
+    if saida.is_none() && partida.saida.is_some() {
+        let _ = eventos.unbounded_send(Evento::SemSaida);
+    }
+    let mut processo = Processo::abrir(pasta, partida, saida)?;
     let inicio = Instant::now();
     loop {
         if let Some(codigo) = processo.saiu() {
@@ -401,12 +433,11 @@ fn recusa() -> anyhow::Error {
 
 async fn sessao(
     pasta: &Pasta,
-    volume: u8,
-    som: Som,
+    partida: &Partida,
     comandos: &mut mpsc::UnboundedReceiver<String>,
     eventos: &mpsc::UnboundedSender<Evento>,
 ) -> Result<()> {
-    let (mut processo, canal) = abrir(pasta, volume, som).await?;
+    let (mut processo, canal) = abrir(pasta, partida, eventos).await?;
     let (mut envio, chegada) = canal.split();
     let mut chegada = chegada.fuse();
     let mut limite_login = FutureExt::fuse(Timer::after(ESPERA_LOGIN));
@@ -480,6 +511,14 @@ mod testes {
         assert_eq!(e.item.decorations.identity.name, "Nome");
         assert_eq!(e.item.decorations.creators[0].entity.decorations.identity.name, "Artista");
         assert_eq!((e.volume, e.options.shuffle), (30., true));
+    }
+
+    #[test]
+    fn so_reabre_quando_o_som_muda() {
+        let base = Partida::default();
+        assert!(base.soa_como(&Partida { volume: 90, ..base.clone() }));
+        assert!(!base.soa_como(&Partida { nivel: Nivel::Alto, ..base.clone() }));
+        assert!(!base.soa_como(&Partida { saida: Some("x".into()), ..base.clone() }));
     }
 
     #[test]

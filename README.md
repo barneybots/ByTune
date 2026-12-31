@@ -14,6 +14,9 @@ Projeto pessoal, sem ligação com o Spotify. Só para Windows, e precisa de con
 - Fila com botão "+", aleatório, repetir e modo mini.
 - Equalizador de seis faixas, com um controle só de grave e ajustes prontos.
 - Letra em tempo real; clicar numa linha leva a música até ela.
+- Pôr músicas nas suas playlists, pela lista ou pela música que está tocando.
+- Volume igual entre as músicas e escolha da saída de som: fone, caixa ou monitor.
+- Timer para dormir, por tempo ou no fim da música.
 - Teclas de mídia do teclado e cartão de mídia do Windows.
 - Ícone perto do relógio, com a opção de seguir tocando com a janela fechada.
 
@@ -64,7 +67,7 @@ O app usa a pasta `soloist` que estiver ao lado do executável ou acima dele. Se
 | `app/soloist.exe` | Baixado do Spotify. Vence em 90 dias; o app avisa antes e atualiza pelos ajustes |
 | `dados/` | Chave e conta. Não copiar, não publicar |
 | `cache/` | Músicas em cache |
-| `ajustes.json` | Vidro, tom, volume, equalizador e o que fazer ao fechar |
+| `ajustes.json` | Vidro, tom, volume, equalizador, saída de som e o que fazer ao fechar |
 | `soloist.log` | Registro da última execução |
 
 ## Equalizador
@@ -75,6 +78,10 @@ ligado o volume geral cai 3 dB, uma folga do Spotify para o grave não distorcer
 
 O Spotify não documenta esse ajuste. Se uma versão nova do Soloist deixar de aceitar, a música toca normal,
 sem o efeito.
+
+Na mesma caixa ficam o volume igual e a saída de som, que também reabrem o Soloist. O volume igual já vem
+ligado no nível normal, que é o padrão dele. Se a saída escolhida estiver desligada, o som vai para a padrão
+do Windows e o app avisa.
 
 ## Letra
 
@@ -98,7 +105,9 @@ O Client secret não é usado. O acesso fica no Gerenciador de Credenciais do Wi
 `ByTune/Spotify`, e o botão Desconectar, nos ajustes, apaga ele.
 
 "Mais ouvidas" e "Ouvidas há pouco" pedem uma permissão a mais; quem conectou antes delas existirem
-libera com um clique na própria página.
+libera com um clique na própria página. Pôr músicas em playlists também pede uma permissão, na primeira vez.
+Só aparecem as playlists em que você pode mexer. O app avisa quando a música já está lá, mas só sabe das que
+já leu: numa playlist grande que você não abriu, ela pode entrar repetida.
 
 Limites que são do Spotify: as playlists feitas por ele não mostram as músicas para outros apps, e há uma
 cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
@@ -113,6 +122,8 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 | Ctrl + K | Ir para a busca |
 | Ctrl + M | Modo mini |
 | Ctrl + L | Letra |
+| Ctrl + T | Timer para dormir |
+| Esc | Fechar a caixa aberta |
 
 ## Código
 
@@ -122,7 +133,10 @@ cota de pedidos. Por isso as listas são lidas aos poucos, conforme você rola.
 | `src/estado.rs` | Estado do app e o que cada botão faz |
 | `src/conta.rs` | Login e pedidos à API do Spotify |
 | `src/biblioteca.rs` | Playlists, álbuns, Curtidas e busca |
-| `src/som.rs` | Equalizador: escreve os ganhos nas preferências do Soloist |
+| `src/som.rs` | Equalizador, que escreve os ganhos nas preferências do Soloist, e o volume igual |
+| `src/saida.rs` | Lista as saídas de som do Windows |
+| `src/dormir.rs` | Timer para dormir |
+| `src/caixas.rs` | As caixas do timer, das playlists e da saída de som |
 | `src/letra.rs`, `src/tela_letra.rs` | Busca a letra, acompanha a música e desenha a página |
 | `src/instalar.rs` | Baixa, confere e atualiza o Soloist |
 | `src/sistema.rs` | Teclas de mídia, ícone perto do relógio e janela única |

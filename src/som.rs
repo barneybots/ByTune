@@ -29,6 +29,35 @@ pub const PRONTOS: [(&str, &str, [f32; 6]); 5] = [
 
 const PREFIXO: &str = "audio.equalizer";
 
+/// Deixa músicas gravadas altas e baixas com o mesmo volume. É do próprio Soloist, e o padrão dele é o
+/// nível normal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Nivel {
+    Desligado,
+    Baixo,
+    #[default]
+    Normal,
+    Alto,
+}
+
+pub const NIVEIS: [(&str, &str, Nivel); 4] = [
+    ("n-desligado", "Desligado", Nivel::Desligado),
+    ("n-baixo", "Baixo", Nivel::Baixo),
+    ("n-normal", "Normal", Nivel::Normal),
+    ("n-alto", "Alto", Nivel::Alto),
+];
+
+impl Nivel {
+    pub fn opcao(self) -> &'static str {
+        match self {
+            Nivel::Desligado => "off",
+            Nivel::Baixo => "quiet",
+            Nivel::Normal => "normal",
+            Nivel::Alto => "loud",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Som {

@@ -22,6 +22,7 @@ icones!(
     "tocar", "pausar", "proxima", "anterior", "aleatorio", "repetir", "repetir1", "coracao",
     "coracao-cheio", "inicio", "buscar", "fila", "volume", "mudo", "mini", "ampliar", "ajustes",
     "voltar", "fechar", "minimizar", "maximizar", "relogio", "marca", "mais", "equalizador", "letra",
+    "dormir", "playlist", "certo",
 );
 
 impl AssetSource for Recursos {

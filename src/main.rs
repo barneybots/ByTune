@@ -2,14 +2,17 @@
 
 mod biblioteca;
 mod busca;
+mod caixas;
 mod capas;
 mod conta;
 mod dados;
+mod dormir;
 mod estado;
 mod instalar;
 mod letra;
 mod musica;
 mod recursos;
+mod saida;
 mod sistema;
 mod soloist;
 mod som;
